@@ -198,6 +198,9 @@ tasks.register<Test>("smokeTest") {
     }
     maxParallelForks = 1
     jvmArgs("-Xmx1g")
+    // A small common ForkJoinPool, as on a 3-vCPU box: SubmissionBurstSmokeTest needs it to show
+    // the submission stall of bean 483m, which a many-core machine's pool hides.
+    systemProperty("java.util.concurrent.ForkJoinPool.common.parallelism", "2")
     dependsOn(dumpPresets)
     inputs.file(presetsJson)
     systemProperty("presets.json", presetsJson.get().asFile.path)

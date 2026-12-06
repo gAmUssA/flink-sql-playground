@@ -51,7 +51,9 @@ apply), and it never applies `.railway/railway.ts`. So order the two:
 2. **Memory**: set the service to **at least 3.5 GB**. The container caps the JVM heap at
    `-Xmx2048m`, and the image built from `Dockerfile` also maps its ~200 MB AOT cache (see
    Memory Budget). 4 GB is comfortable. Session capacity is `FLINK_MAX_SESSIONS` (Railway variable);
-   a 32-session local run peaked at 1.29 GB resident.
+   a 32-session local run peaked at 1.29 GB resident. A later local run measured more under other
+   conditions: 2360 MiB peak at 32 users, on macOS, without the AOT cache, after 8 and 20 users on the
+   same server (see Measuring capacity); the two have not been reconciled.
 3. **Port**: none needed — Railway injects `$PORT` and the app binds it
    (`quarkus.http.port=${PORT:9090}`).
 4. **Scale-to-zero**: enable serverless / app-sleep in the service settings. The
@@ -243,6 +245,26 @@ docker run -p 9090:9090 \
 Measured: RSS about 1.1 GB after a cold start and two queries with the cache, about
 0.8 GB without it (`docs/STARTUP.md`); Railway container memory 643 MB after queries
 without the cache.
+
+### Measuring capacity
+
+`npm run load-test` (AGENTS.md, Build and test) drives a running server with N users and gates
+the run: no failed request and a batch p95 of at most 5000 ms. With `--pid` it reports the server's
+resident memory in MiB (read with `ps`), and with `--hold-streams` the CPU each running stream
+costs. Local numbers
+(2026-12-06, macOS, built jar without the AOT cache, `-XX:ActiveProcessorCount=4 -Xmx2048m`,
+`FLINK_MAX_SESSIONS=40`, one server running 8, 20, then 32 users of 3 rounds):
+
+| Users | Batch p95 | Errors | Resident memory after the run |
+|-------|-----------|--------|-------------------------------|
+| 8     | 2.8 s     | 0      | 1160 MiB (337 MiB before)     |
+| 20    | 0.8 s     | 0      | 1617 MiB                      |
+| 32    | 1.2 s     | 0      | 2360 MiB peak                 |
+
+Resident memory does not fall back when the sessions close: the heap grows toward `-Xmx` and
+stays. One unbounded stream at 5 rows/s held for 30 s cost about 0.02 CPU cores (0.64 cores for 32
+streams, 0.01 idle). These are inputs for sizing, not limits; `FLINK_MAX_SESSIONS` and `-Xmx` stay
+as they are until a sizing round sets them from measurements.
 
 The JVM is configured with `-Xmx2048m -XX:+UseG1GC
 -XX:MetaspaceSize=128m -XX:MaxMetaspaceSize=384m -XX:AOTCache=app.aot` (see `Dockerfile`; the
