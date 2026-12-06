@@ -175,13 +175,17 @@ test('the first Run builds the schema once; a second Run only runs the query', a
 test('a double click on Run opens one session and runs once', async ({ page, isMobile }) => {
   test.skip(isMobile);
   const calls = await open(page, [{ src: embedSrc(), width: 600, height: 500 }]);
-  await page.route(isCreate, async (route) => { await new Promise((r) => setTimeout(r, 600)); await route.fallback(); });
+  // The create is held until both extra presses are in, whatever the machine's speed.
+  let release;
+  const held = new Promise((r) => { release = r; });
+  await page.route(isCreate, async (route) => { await held; await route.fallback(); });
   const f = await ready(page);
   const run = f.locator('#run-query-btn');
   await run.click();
   await expect(f.locator('#results-container')).toContainText('Waking up the Flink cluster');
   await run.click({ force: true }).catch(() => {});
   await f.locator('body').press('Control+Enter').catch(() => {});
+  release();
   await expect(f.locator('.rv-table tbody tr')).toHaveCount(5);
   expect(calls.filter((c) => c === 'POST /api/sessions')).toHaveLength(1);
   expect(calls.filter((c) => c.endsWith('/execute/stream'))).toHaveLength(1);
@@ -191,14 +195,19 @@ test('cold start: a sleeping backend answers 503, the embed says so and keeps tr
   test.skip(isMobile);
   const calls = await open(page, [{ src: embedSrc(), width: 600, height: 500 }]);
   let attempts = 0;
+  // The third create (the one that wakes) is held until the waking state has been read.
+  let release;
+  const woken = new Promise((r) => { release = r; });
   await page.route(isCreate, async (route) => {
     if (route.request().method() === 'POST' && ++attempts <= 2) return route.fulfill({ status: 503, body: 'upstream starting' });
+    if (route.request().method() === 'POST') await woken;
     return route.fallback();
   });
   const f = await ready(page);
   await f.locator('#run-query-btn').click();
   await expect(f.locator('#results-container')).toContainText('Waking up the Flink cluster…');
   await expect(f.locator('#status-text')).toHaveText('Waking up the Flink cluster…');
+  release();
   await expect(f.locator('.rv-table tbody tr')).toHaveCount(5);
   expect(attempts).toBe(3);
   expect(calls.filter((c) => c === 'POST /api/sessions')).toHaveLength(3);
