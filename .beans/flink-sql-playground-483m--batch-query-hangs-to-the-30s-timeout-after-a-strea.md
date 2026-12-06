@@ -5,7 +5,7 @@ status: completed
 type: bug
 priority: high
 created_at: 2026-11-25T08:22:46Z
-updated_at: 2026-12-06T08:08:11Z
+updated_at: 2026-12-06T08:38:52Z
 ---
 
 Found by `scripts/load-test.mjs` (2026-11-25, local prod build, 4 CPUs emulated, -Xmx1536m). With 8 to 40 concurrent users doing DDL, batch, stream three times each, 3 to 4 batch queries per run hit `408 EXECUTION_TIMEOUT` (30s). The count stays about the same from 8 to 40 users, so it is not capacity. One-round runs at 4 and 8 users are clean, and so is 1 user with 3 rounds.
@@ -47,3 +47,12 @@ Evidence (local prod jar, `-XX:ActiveProcessorCount=4 -Xmx2048m`, `FLINK_MAX_SES
   - Fix reverted: failed 5 of 5 runs (4x a batch hit the 30 s `ExecutionTimeoutException` in round 1, 1x all 16 streams of round 2 got no answer in 45 s).
   - Fix in: passed 10 of 10 runs, slowest batch per round 0.3-1.0 s.
 - After the fix, 8/20/32 users x 3 rounds, three times each at the default pool (parallelism 3): 0 timeouts, 0 errors, batch p95 0.9-3.0 s. Twice each at parallelism 2: 0 errors. Mid-burst dumps show the waits on virtual threads, none on the common pool.
+
+## Review round 2
+
+The smoke test asserted a 10 s latency bound, an elapsed-time check with no product deadline behind it (testing-standards Determinism). It now asserts the outcome the bug produced: every batch of every round returns rows, untruncated, and none fails with `ExecutionTimeoutException` (the product's 30 s execution deadline) or anything else. The only time bound is a harness watchdog of 4 x 30 s + 30 s = 150 s per phase, so a hung burst fails the test instead of hanging CI. Latency stays with the load test's gate.
+
+Found while doing it: the batch queries that did answer during a stall came back truncated to 1 row, because they first returned rows after the 15 s collection limit. The test asserts that too.
+
+- Fix reverted (`SharedClusterExecutor` at `27e1cd4`), pool pinned to 2: failed 5 of 5. Three runs failed in round 1 with 1 to 3 of 16 batch queries on `ExecutionTimeoutException` and the rest `1 rows (truncated)`; two runs failed with all 16 streams of round 2 hung past the 150 s harness bound.
+- Fix in: passed 10 of 10 (5.8 to 11.9 s per run), every batch 199 or 200 rows, none truncated.
