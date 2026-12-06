@@ -2,8 +2,8 @@
 // The load-test gate run as a process, through its entry points (bean zd23): `npm run load-test`
 // and `node scripts/load-test.mjs`, against a local HTTP fixture that stands in for the playground's
 // API. Checks the exit code, one JSON line on stdout, the verdict on stderr, and that every session
-// is deleted, for a clean run, an HTTP failure, a stream error frame, a usage error and a hold
-// stream whose setup the server never answers.
+// is deleted, for a clean run, an HTTP failure, a stream error frame, a usage error, a hold stream
+// whose setup the server never answers, and hold setups that fail at once.
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -19,10 +19,11 @@ const CLI_BOUND_MS = 20000;
 /**
  * A stand-in for the playground API. {@code behaviour}: batchStatus answers every SELECT on
  * /execute with that HTTP status; streamError ends every stream with an error frame; hangHoldDdl
- * never answers the hold profile's CREATE TABLE u.
+ * never answers the hold profile's CREATE TABLE u; holdDdlStatus answers it with that HTTP status;
+ * holdErrorFirst sends the held stream an error frame before any schema frame.
  */
 async function startFixture(behaviour = {}) {
-  const seen = { deletes: 0, holdDdl: 0 };
+  const seen = { deletes: 0, holdDdl: 0, holdStreams: 0 };
   let sessions = 0;
   const server = http.createServer((req, res) => {
     let body = '';
@@ -42,6 +43,10 @@ async function startFixture(behaviour = {}) {
         if (sql.includes('CREATE TEMPORARY TABLE u ')) {
           seen.holdDdl++;
           if (behaviour.hangHoldDdl) return; // no answer, not even headers
+          if (behaviour.holdDdlStatus) {
+            json(behaviour.holdDdlStatus, { code: 'INTERNAL_ERROR', message: 'Internal error' });
+            return;
+          }
         }
         if (behaviour.batchStatus && sql.startsWith('SELECT')) {
           json(behaviour.batchStatus, { code: 'EXECUTION_TIMEOUT', message: 'Query execution timed out' });
@@ -51,6 +56,12 @@ async function startFixture(behaviour = {}) {
       } else if (req.method === 'POST' && req.url.endsWith('/execute/stream')) {
         res.writeHead(200, { 'content-type': 'application/x-ndjson' });
         const frame = (value) => res.write(`${JSON.stringify(value)}\n`);
+        if (sql.includes('FROM u ')) seen.holdStreams++;
+        if (sql.includes('FROM u ') && behaviour.holdErrorFirst) {
+          frame({ type: 'error', message: 'Query failed', code: 'STREAM_ERROR' });
+          res.end();
+          return;
+        }
         frame({ type: 'schema', columns: ['c', 'n'], types: ['STRING', 'BIGINT'] });
         if (sql.includes('FROM u ')) { // the held, unbounded stream: rows until the client goes
           const timer = setInterval(() => frame({ type: 'row', kind: '+I', values: ['a', 1] }), 50);
@@ -184,6 +195,47 @@ test('a hold stream whose setup is never answered fails the run and still cleans
     assert.deepEqual(run.errors, { 'hold:not every stream started within 1000 ms': 1 });
     assert.match(stderr, /load-test: FAIL/);
     assert.equal(fixture.seen.holdDdl, 2);
+    assert.equal(fixture.seen.deletes, 2);
+  } finally {
+    await fixture.close();
+  }
+});
+
+// --pid makes a started hold measure CPU (idleCores, heldCores); the test runner's own pid is a
+// process ps can read. A hold that failed to start must report no such measurement.
+test('a hold setup that fails at once is not started: no measurement, its error kept, sessions deleted', async () => {
+  const fixture = await startFixture({ holdDdlStatus: 500 });
+  try {
+    const { code, stdout, stderr } = await runCli(process.execPath,
+      [SCRIPT, fixture.url, '2', '1', '--hold-streams=1', `--pid=${process.pid}`]);
+    assert.equal(code, 1, stderr);
+    const run = result(stdout);
+    assert.equal(run.pass, false);
+    assert.equal(run.hold.started, false);
+    assert.equal(run.hold.idleCores, undefined, JSON.stringify(run.hold));
+    assert.equal(run.hold.heldCores, undefined, JSON.stringify(run.hold));
+    assert.equal(run.hold.coresPerStream, undefined, JSON.stringify(run.hold));
+    assert.deepEqual(run.errors, { 'hold:500 INTERNAL_ERROR': 2 });
+    assert.match(stderr, /load-test: FAIL/);
+    assert.equal(fixture.seen.holdDdl, 2);
+    assert.equal(fixture.seen.holdStreams, 0);
+    assert.equal(fixture.seen.deletes, 2);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('a held stream whose first frame is an error is not started either', async () => {
+  const fixture = await startFixture({ holdErrorFirst: true });
+  try {
+    const { code, stdout, stderr } = await runCli(process.execPath,
+      [SCRIPT, fixture.url, '2', '1', '--hold-streams=1', `--pid=${process.pid}`]);
+    assert.equal(code, 1, stderr);
+    const run = result(stdout);
+    assert.equal(run.hold.started, false);
+    assert.equal(run.hold.heldCores, undefined, JSON.stringify(run.hold));
+    assert.deepEqual(run.errors, { 'hold:stream error STREAM_ERROR': 2 });
+    assert.equal(fixture.seen.holdStreams, 2);
     assert.equal(fixture.seen.deletes, 2);
   } finally {
     await fixture.close();

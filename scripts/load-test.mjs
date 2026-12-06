@@ -200,8 +200,9 @@ async function main(args, startBoundMs = HOLD_START_BOUND_MS) {
   /**
    * Creates the unbounded table, opens the stream and reads it until {@code stop} aborts it. Every
    * request carries {@code stop}, so aborting it also ends a setup the server never answers.
-   * Resolves {@code started} at the schema frame; records an error if the stream fails or ends
-   * before it is cancelled.
+   * Calls {@code started(true)} at the schema frame, or {@code started(false)} when setup or the
+   * stream fails first (an HTTP error, an error frame before the schema); records an error if the
+   * stream fails or ends before it is cancelled.
    */
   async function holdStream(session, started, stop) {
     let rows = 0;
@@ -217,7 +218,7 @@ async function main(args, startBoundMs = HOLD_START_BOUND_MS) {
         buffered = lines.pop();
         for (const line of lines.filter(Boolean)) {
           const frame = JSON.parse(line);
-          if (frame.type === 'schema' && !begun) { begun = true; started(); }
+          if (frame.type === 'schema' && !begun) { begun = true; started(true); }
           if (frame.type === 'row') rows++;
           if (frame.type === 'error') throw new Error(`stream error ${frame.code ?? '?'}`);
           if (frame.type === 'end') throw new Error('held stream ended before it was cancelled');
@@ -228,7 +229,7 @@ async function main(args, startBoundMs = HOLD_START_BOUND_MS) {
       if (!stop.aborted) fail('hold', e.message);
       return rows;
     } finally {
-      if (!begun) started(); // never leave the hold waiting on a stream that failed to start
+      if (!begun) started(false); // never leave the hold waiting on a stream that failed to start
     }
   }
 
@@ -264,17 +265,20 @@ async function main(args, startBoundMs = HOLD_START_BOUND_MS) {
     const starts = live.map(() => { let resolve; const p = new Promise((r) => { resolve = r; }); return { p, resolve }; });
     const held = live.map((session, i) => holdStream(session, starts[i].resolve, stop.signal));
     let lateTimer;
-    const allStarted = Promise.all(starts.map((s) => s.p)).then(() => true);
-    const late = new Promise((resolve) => { lateTimer = setTimeout(() => resolve(false), startBoundMs); });
-    const started = await Promise.race([allStarted, late]);
+    // 'started' when every stream reached its schema frame, 'failed' when one failed first (its own
+    // error is already recorded), 'late' when they had not all settled within the bound.
+    const settled = Promise.all(starts.map((s) => s.p)).then((ok) => (ok.every(Boolean) ? 'started' : 'failed'));
+    const late = new Promise((resolve) => { lateTimer = setTimeout(() => resolve('late'), startBoundMs); });
+    const outcome = await Promise.race([settled, late]);
     clearTimeout(lateTimer);
+    const started = outcome === 'started';
     let holdStart = null;
     let holdEnd = null;
     if (started) {
       holdStart = pid !== null ? await serverSample(pid) : null;
       await new Promise((resolve) => setTimeout(resolve, holdSeconds * 1000));
       holdEnd = pid !== null ? await serverSample(pid) : null;
-    } else {
+    } else if (outcome === 'late') {
       fail('hold', `not every stream started within ${startBoundMs} ms`);
     }
     stop.abort(); // ends the held streams and any setup still waiting for an answer
