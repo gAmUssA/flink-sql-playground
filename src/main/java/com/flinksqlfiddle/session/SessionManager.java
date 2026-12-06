@@ -14,6 +14,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.UUID;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Function;
 
 /**
@@ -29,6 +30,13 @@ import java.util.function.Function;
 public class SessionManager {
 
     private static final Logger log = LoggerFactory.getLogger(SessionManager.class);
+
+    /**
+     * Bounds of the {@code Retry-After} a refused create gets. There is no queue, so the value is a
+     * spread, not a promise: refused clients pick different seconds and do not all return at once.
+     */
+    static final int RETRY_AFTER_MIN_SECONDS = 5;
+    static final int RETRY_AFTER_MAX_SECONDS = 30;
 
     private final Cache<String, FlinkSession> sessions;
     private final Semaphore seats;
@@ -80,7 +88,7 @@ public class SessionManager {
         sessions.cleanUp(); // expire idle sessions first, so their seats are free for this create
         if (!seats.tryAcquire()) {
             log.warn("Session limit exceeded: all {} seats taken", maxSessions);
-            throw new SessionLimitExceededException(maxSessions);
+            throw new SessionLimitExceededException(maxSessions, retryAfterSeconds());
         }
         boolean stored = false;
         try {
@@ -95,6 +103,11 @@ public class SessionManager {
                 seats.release(); // the removal listener never sees a session that was not stored
             }
         }
+    }
+
+    /** A whole number of seconds between the bounds, uniformly spread. */
+    static long retryAfterSeconds() {
+        return ThreadLocalRandom.current().nextLong(RETRY_AFTER_MIN_SECONDS, RETRY_AFTER_MAX_SECONDS + 1L);
     }
 
     public FlinkSession getSession(String sessionId) {

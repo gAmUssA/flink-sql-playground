@@ -9,11 +9,13 @@ import com.flinksqlfiddle.session.SessionManager;
 import com.flinksqlfiddle.session.SessionNotFoundException;
 import io.quarkus.test.InjectMock;
 import io.quarkus.test.junit.QuarkusTest;
+import io.restassured.http.ContentType;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
 import static io.restassured.RestAssured.given;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.emptyOrNullString;
 import static org.hamcrest.Matchers.is;
 import static org.mockito.Mockito.mock;
@@ -37,13 +39,43 @@ class SessionResourceTest {
                 .body("sessionId", is("abc-123"));
     }
 
+    /**
+     * The "full" contract old and new clients rely on (ADR 0010, docs/design/horizontal-scale.md
+     * section 4): 429, code SESSION_LIMIT_EXCEEDED, a body of exactly {error, code}, JSON, and a
+     * Retry-After in whole seconds.
+     */
     @Test
-    void createSessionLimitExceededReturns429() {
-        when(sessionManager.createSession()).thenThrow(new SessionLimitExceededException(5));
+    void createSessionLimitExceededReturns429WithRetryAfter() {
+        when(sessionManager.createSession()).thenThrow(new SessionLimitExceededException(5, 17));
 
         given().when().post("/api/sessions")
                 .then().statusCode(429)
-                .body("code", is("SESSION_LIMIT_EXCEEDED"));
+                .contentType(ContentType.JSON)
+                .header("Retry-After", "17")
+                .body("size()", is(2))
+                .body("code", is("SESSION_LIMIT_EXCEEDED"))
+                .body("error", is("Maximum number of concurrent sessions (5) reached"));
+    }
+
+    @Test
+    void retryAfterIsAtLeastOneSecond() {
+        when(sessionManager.createSession()).thenThrow(new SessionLimitExceededException(5, 0));
+
+        given().when().post("/api/sessions")
+                .then().statusCode(429)
+                .header("Retry-After", "1");
+    }
+
+    /** A page on another origin (the Pages SPA) can read Retry-After only if CORS exposes it. */
+    @Test
+    void crossOriginCallersCanReadRetryAfter() {
+        when(sessionManager.createSession()).thenThrow(new SessionLimitExceededException(5, 12));
+
+        given().header("Origin", "https://gamussa.github.io").when().post("/api/sessions")
+                .then().statusCode(429)
+                .header("Access-Control-Allow-Origin", "https://gamussa.github.io")
+                .header("Access-Control-Expose-Headers", containsString("Retry-After"))
+                .header("Retry-After", "12");
     }
 
     @Test

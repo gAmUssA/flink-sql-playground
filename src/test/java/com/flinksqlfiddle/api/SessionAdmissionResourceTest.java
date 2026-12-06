@@ -24,7 +24,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * The create burst over HTTP, on the real {@code SessionManager} and the shared MiniCluster: 50
  * concurrent {@code POST /api/sessions} against {@code flink.max-sessions=10} give exactly 10 x 201
- * and 40 x 429 {@code SESSION_LIMIT_EXCEEDED}; every admitted session runs {@code SELECT 1}; after
+ * and 40 x 429 {@code SESSION_LIMIT_EXCEEDED} with a {@code Retry-After} of 5 to 30 s; every admitted session runs {@code SELECT 1}; after
  * the 10 are deleted, 10 new creates succeed.
  */
 @QuarkusTest
@@ -129,6 +129,8 @@ class SessionAdmissionResourceTest {
         for (Response r : refused) {
             assertEquals(429, r.statusCode());
             assertEquals("SESSION_LIMIT_EXCEEDED", r.jsonPath().getString("code"));
+            long retryAfter = Long.parseLong(r.header("Retry-After"));
+            assertTrue(retryAfter >= 5 && retryAfter <= 30, "Retry-After " + retryAfter + " outside 5-30 s");
         }
         selectOneInEach(ids);
 

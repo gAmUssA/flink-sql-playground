@@ -5,16 +5,16 @@ status: in-progress
 type: task
 priority: normal
 created_at: 2026-12-06T06:42:19Z
-updated_at: 2026-12-06T07:48:44Z
+updated_at: 2026-12-06T07:50:07Z
 parent: flink-sql-playground-yz6o
 ---
 
 Phase 2 of docs/design/horizontal-scale.md, section 4 (ADR 0011, accepted). Starts now.
 
 - [x] Atomic admission in SessionManager: reserve a seat (Semaphore with maxSessions permits, or CAS) before creating; release exactly once per session (idle expiry, delete, close, failed create); drop Caffeine size-based eviction so an admitted session is never evicted for size
-- [ ] Burst test: 50 concurrent creates released together on a latch against max-sessions=10 give exactly 10 created and 40 x 429 SESSION_LIMIT_EXCEEDED with Retry-After; every accepted session runs SELECT 1; after delete/expiry (fake ticker) 10 new creates succeed. At SessionManager level and at REST level
-- [ ] Error contract (status/code matrix below): full stays 429 SESSION_LIMIT_EXCEEDED and gains Retry-After (5-30 s with jitter, at least 1); body stays {error, code}; RATE_LIMITED unchanged; 503 CAPACITY_WAKING reserved for phase 3. Note it in ADR 0010's error contract
-- [ ] CORS: quarkus.http.cors.exposed-headers=Retry-After (Pages SPA reading w1's delay; Retry-After is not CORS-safelisted)
+- [x] Burst test: 50 concurrent creates released together on a latch against max-sessions=10 give exactly 10 created and 40 x 429 SESSION_LIMIT_EXCEEDED with Retry-After; every accepted session runs SELECT 1; after delete/expiry (fake ticker) 10 new creates succeed. At SessionManager level and at REST level
+- [x] Error contract (status/code matrix below): full stays 429 SESSION_LIMIT_EXCEEDED and gains Retry-After (5-30 s with jitter, at least 1); body stays {error, code}; RATE_LIMITED unchanged; 503 CAPACITY_WAKING reserved for phase 3. Note it in ADR 0010's error contract
+- [x] CORS: quarkus.http.cors.exposed-headers=Retry-After (Pages SPA reading w1's delay; Retry-After is not CORS-safelisted)
 - [ ] Inert client side of remote placement (design section 2): sessionApiBase = apiBase || controlApiBase (window.API_BASE, never location.origin) for every session call; worker origin allowlist ^https://w[0-9]+\.sql\.selectstar\.stream$ (anything else fails the create); CSP connect-src https://*.sql.selectstar.stream in application.properties and scripts/build-static-site.js, index and embed; every create sends POST /api/sessions?placement=remote. A phase 2 server ignores the parameter and never sends apiBase
 - [x] UX design step, before any frontend code: a UI specialist designs the waiting state for the SPA and the embed: states (waking, full, rate-limited, gave up), copy, motion (reduced-motion safe), accessibility (live region, focus), text contrast >= 4.5:1
 - [ ] Frontend: SPA waiting state with auto-retry after Retry-After plus jitter for up to ~3 min, editor stays usable, Cancel and Retry; embed: same state inside its retry loop, still no session before Run; default delay when Retry-After is missing

@@ -84,6 +84,8 @@ class SessionAdmissionTest {
 
             assertEquals(MAX_SESSIONS, ids.size(), "round " + round + ": admitted");
             assertEquals(BURST - MAX_SESSIONS, outcomes.stream().filter(o -> o.refused() != null).count(), "round " + round + ": refused");
+            outcomes.stream().filter(o -> o.refused() != null).mapToLong(o -> o.refused().retryAfterSeconds())
+                    .forEach(s -> assertTrue(s >= 5 && s <= 30, "Retry-After " + s + " outside 5-30 s"));
             assertEquals(MAX_SESSIONS, ids.stream().distinct().count(), "round " + round + ": distinct ids");
             for (String id : ids) {
                 assertEquals(id, manager.getSession(id).getSessionId(), "round " + round + ": an admitted session was evicted");
