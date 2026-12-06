@@ -12,6 +12,8 @@ import org.apache.flink.streaming.api.graph.StreamGraph;
 import org.apache.flink.util.function.FunctionUtils;
 
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 
 /**
  * Submits a job straight to the in-process {@link SharedMiniCluster}, the way Flink's
@@ -23,8 +25,17 @@ import java.util.concurrent.CompletableFuture;
  * cannot see Flink's classes, so the client retried until it timed out (about 10 s) and the
  * real error was lost. In-process, the {@link MiniClusterJobClient} hands back the job's
  * failure with the user-code class loader.
+ *
+ * <p>The wait for a job's initialization runs on {@link #INITIALIZATION_WAITS}, never on the common
+ * ForkJoinPool. Flink creates a JobMaster with a short task on the common pool (the Pekko supervisor's
+ * reply in {@code SupervisorActor.startRpcActor}). Waits there, which sleep until their job is
+ * initialized, filled the pool during a burst of submissions, and the JobMaster tasks they waited for
+ * queued behind them: every query of the burst hung, for about 30 s or for good (bean 483m).
  */
 public class SharedClusterExecutor implements PipelineExecutor {
+
+    /** One virtual thread per wait: a sleeping wait holds no carrier and no common-pool worker. */
+    private static final Executor INITIALIZATION_WAITS = Executors.newVirtualThreadPerTaskExecutor();
 
     private final SharedMiniCluster cluster;
 
@@ -45,7 +56,7 @@ public class SharedClusterExecutor implements PipelineExecutor {
                             () -> miniCluster.requestJobResult(submission.getJobID()).get(),
                             userCodeClassloader);
                     return submission;
-                }))
+                }), INITIALIZATION_WAITS)
                 .thenApply(submission -> new MiniClusterJobClient(submission.getJobID(), miniCluster,
                         userCodeClassloader, MiniClusterJobClient.JobFinalizationBehavior.NOTHING));
     }

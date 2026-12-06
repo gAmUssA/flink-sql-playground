@@ -60,6 +60,32 @@ npx playwright test   # browser tests, static server + stubbed API, no backend
   `embed.html` is checked at `performance=80`, not 85: its score sits near 82, a few points under the
   index page, and the median of 3 runs alone does not close that gap. Bean `flink-sql-playground-ztp3`
   trims what embed mode loads and then raises the embed threshold back to 85.
+- Load test (not in CI; beans 483m, zd23): start the built jar the way a small box runs it, then run
+  `npm run load-test -- <url> <users> [rounds] [--pid=<server pid>] [--hold-streams=<seconds>]`:
+
+  ```bash
+  ./gradlew quarkusBuild
+  FLINK_MAX_SESSIONS=40 java -XX:ActiveProcessorCount=4 -Xmx2048m -jar build/quarkus-app/quarkus-run.jar &
+  npm run load-test -- http://localhost:9090 32 3 --pid=$!
+  ```
+
+  Each user creates a session and runs DDL, a batch query and a bounded streaming query per round.
+  The users start together and run concurrently, each sending its next request when the previous
+  one is answered, so they drift apart over the rounds. The thresholds are constants at the top of `scripts/load-test.mjs`: no failed
+  request (a `408 EXECUTION_TIMEOUT` or a stream error frame counts) and a batch p95 of at most
+  5000 ms. A breach exits 1 and lists itself on stderr; a usage error exits 2. stdout is one JSON
+  line: per request kind `n` (successful requests) and `p50`/`p95`/`max` in ms; `errors` keyed
+  `kind:reason`; `breaches` and `pass`. `--pid` adds `serverRssMiB` (`start`, `peak`, `end` in MiB,
+  read with `ps`). `--hold-streams=N` (at most 90) then keeps one unbounded faker stream per user open
+  for N seconds and cancels it. `hold.started` is false, and the run fails, when a held stream does
+  not start within 60 s; with `--pid`, `hold.idleCores`, `heldCores` and `coresPerStream`
+  give the CPU per running stream. Keep `-XX:ActiveProcessorCount`: the common ForkJoinPool is
+  sized from it, and the stall of bean 483m showed only with a small pool. `QUARKUS_HTTP_PORT`
+  moves the server off 9090.
+- Never block on the common ForkJoinPool in code that submits Flink jobs (a `thenApplyAsync` with no
+  executor runs there): Flink's JobMaster creation needs a task on that pool, so blocked waits there
+  starve the jobs they wait for (bean 483m, `SharedClusterExecutor`). `smokeTest` pins the pool to
+  2 workers so `SubmissionBurstSmokeTest` catches it.
 - `embed.html` is the compact iframe page (ADR 0008). It shares `js/app.js`, which runs in embed mode
   when `<html data-embed="1">`: no session on load, `embedPrepare()` builds the session and the schema on
   Run. Anything new in `app.js` that runs at load or touches an element must work when the topbar,
