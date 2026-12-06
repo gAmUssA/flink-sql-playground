@@ -101,6 +101,10 @@ function missingTable(sql, built) {
   code: 'TABLE_NOT_FOUND', table, path, ...(suggestion ? { suggestion: suggestion.trim() } : {}) };
 }
 
+// Every answer carries what the real backend's CORS sends, so the stub also serves a page on another
+// origin: the Pages build calling its API_BASE, or any page calling a session worker.
+const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'Retry-After' };
+
 const CREATE = /^\s*(?:--[^\n]*\n\s*)*CREATE\s+(?:TEMPORARY\s+)?(?:TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?`?([^`\s(]+)/i;
 
 const DROP = /^\s*(?:--[^\n]*\n\s*)*DROP\s+(?:TEMPORARY\s+)?(?:TABLE|VIEW)\s+(?!IF\s+EXISTS)`?([^`\s;]+)`?/i;
@@ -112,7 +116,7 @@ async function stubApi(page) {
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname.replace(/^.*\/api\//, '/api/');
-    const json = (status, body) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+    const json = (status, body) => route.fulfill({ status, contentType: 'application/json', headers: CORS, body: JSON.stringify(body) });
     const postSql = () => { try { return JSON.parse(route.request().postData() || '{}').sql || ''; } catch { return ''; } };
     const missing = missingTable(postSql(), built);
     if (missing && /\/(execute|execute\/stream|explain|timeline\/stream)$/.test(path)) return json(400, missing);
@@ -144,7 +148,7 @@ async function stubApi(page) {
       const lines = [{ type: 'schema', columns: COLUMNS, columnTypes: TYPES },
         ...inserts.map((values) => ({ type: 'row', kind: '+I', values })), ...changes.map((c) => ({ type: 'row', ...c })),
         { type: 'end', rowCount: inserts.length + changes.length, truncated: false, executionTimeMs: 12 }];
-      return route.fulfill({ status: 200, contentType: 'application/x-ndjson', body: lines.map((l) => JSON.stringify(l)).join('\n') + '\n' });
+      return route.fulfill({ status: 200, contentType: 'application/x-ndjson', headers: CORS, body: lines.map((l) => JSON.stringify(l)).join('\n') + '\n' });
     }
     if (/\/execute$/.test(path)) {
       // A CREATE TABLE/VIEW (Build Schema) adds the table to the session; one containing
@@ -168,7 +172,7 @@ async function stubApi(page) {
       if (/-- stub: no event time/.test(body.sql || '')) return json(400, { error: 'No event time: none of the tables this query reads declares a WATERMARK', code: 'NO_EVENT_TIME' });
       const lines = [{ type: 'meta', meta: TIMELINE_META }, ...TIMELINE_TICKS.map((k) => ({ type: 'tick', t: k.t, ...(k.wm == null ? {} : { wm: k.wm }) })),
         { type: 'end', count: TIMELINE_TICKS.length, truncated: false }];
-      return route.fulfill({ status: 200, contentType: 'application/x-ndjson', body: lines.map((l) => JSON.stringify(l)).join('\n') + '\n' });
+      return route.fulfill({ status: 200, contentType: 'application/x-ndjson', headers: CORS, body: lines.map((l) => JSON.stringify(l)).join('\n') + '\n' });
     }
     if (/\/explain$/.test(path)) {
       // A statement containing "-- stub: ddl" has no plan (400 NOT_EXPLAINABLE).
@@ -181,4 +185,4 @@ async function stubApi(page) {
   });
 }
 
-module.exports = { stubApi, missingTable, COLUMNS, STREAM_PLAN, BATCH_PLAN, TIMELINE_META, TIMELINE_TICKS };
+module.exports = { stubApi, CORS, missingTable, COLUMNS, STREAM_PLAN, BATCH_PLAN, TIMELINE_META, TIMELINE_TICKS };

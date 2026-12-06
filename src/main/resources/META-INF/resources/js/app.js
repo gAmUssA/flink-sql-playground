@@ -120,11 +120,23 @@ let activeStreamController = null;
 let currentMode = 'STREAMING';
 let activeTab = 'table';
 
-// Backend API base. Empty string = same-origin (the bundled deployment). When the static
-// frontend is hosted separately from the backend, set `window.API_BASE` to the backend
-// origin (e.g. via a small config.js loaded before app.js); every /api call goes through api().
-const API_BASE = (window.API_BASE || '').replace(/\/+$/, '');
-function api(path) { return API_BASE + path; }
+// Backend API bases (ADR 0011, docs/design/horizontal-scale.md section 2).
+// The control API creates sessions and serves fiddles and build info. Empty = same origin (the
+// bundled deployment); the static GitHub Pages build sets `window.API_BASE` (js/config.js) to the
+// backend origin. It is never location.origin: on Pages that is a static host.
+const CONTROL_API_BASE = (window.API_BASE || '').replace(/\/+$/, '');
+// A create may answer with an `apiBase`: the worker that holds the session. Only the session
+// workers are accepted; anything else fails the create. Phase 2 servers never send one.
+const WORKER_ORIGIN = /^https:\/\/w[0-9]+\.sql\.selectstar\.stream$/;
+// Where every call on the current session goes: its worker, or the control API.
+let sessionApiBase = CONTROL_API_BASE;
+function api(path) { return CONTROL_API_BASE + path; }
+function sessionApi(path) { return sessionApiBase + path; }
+// The session base a create answer names, or null when the answer names one the client must refuse.
+function sessionBaseFrom(data) {
+  if (data.apiBase === undefined || data.apiBase === null) return CONTROL_API_BASE;
+  return typeof data.apiBase === 'string' && WORKER_ORIGIN.test(data.apiBase) ? data.apiBase : null;
+}
 
 // Results model
 const R = {
@@ -354,11 +366,15 @@ async function createSessionWithRetry() {
 async function createSession({ quiet = false } = {}) {
   try {
     // An embed bounds each attempt: a hung request must not leave Run disabled for good.
-    const res = await fetch(api('/api/sessions'), quiet ? { method: 'POST', signal: AbortSignal.timeout(WAKE_ATTEMPT_MS) } : { method: 'POST' });
+    // placement=remote: this client can use a session on another worker (ADR 0011).
+    const res = await fetch(api('/api/sessions?placement=remote'), quiet ? { method: 'POST', signal: AbortSignal.timeout(WAKE_ATTEMPT_MS) } : { method: 'POST' });
     if (res.status === 429) { setStatus('Session limit reached — try later', 'error'); return 'failed'; }
     if (quiet && [502, 503, 504].includes(res.status)) return 'retry';
     if (!res.ok) throw new Error('Failed to create session');
     const data = await res.json();
+    const base = sessionBaseFrom(data);
+    if (base === null) throw new Error('The server named an unknown session address');
+    sessionApiBase = base;
     sessionId = data.sessionId;
     setStatus('Session ready', 'ready');
     setStateBadge('ready', 'ready');
@@ -383,7 +399,7 @@ async function warmUp() {
   if (!R.running) setStatus('Warming up engine…', 'compiling');
   // Resolves true only on a 2xx — so a misconfigured API_BASE / CORS / network / 5xx failure
   // doesn't get mislabelled as "Engine ready".
-  const probe = (mode) => fetch(api(`/api/sessions/${sessionId}/execute`), {
+  const probe = (mode) => fetch(sessionApi(`/api/sessions/${sessionId}/execute`), {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sql: 'SELECT 1', mode })
   }).then((r) => r.ok).catch(() => false);
@@ -465,7 +481,7 @@ async function runSchemaBuild() {
     // Empty input OR comments-only input both mean "nothing to run" — don't claim success.
     if (!statements.length) { setStatus('No schema to build', 'ready'); return { ok: false, error: 'The schema editor is empty' }; }
     for (const stmt of statements) {
-      const res = await fetch(api(`/api/sessions/${sessionId}/execute`), {
+      const res = await fetch(sessionApi(`/api/sessions/${sessionId}/execute`), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sql: stmt, mode: getMode() })
       });
@@ -508,7 +524,7 @@ let embedSchemaBuilt = false;   // the schema editor's DDL ran in the current se
 let embedWaking = false;        // show the cold-start state in the results area
 let embedEpoch = 0;             // bumped when the link loads another fiddle: work started for the old one is dropped
 
-function resetEmbedSession() { sessionId = null; embedSchemaBuilt = false; }
+function resetEmbedSession() { sessionId = null; sessionApiBase = CONTROL_API_BASE; embedSchemaBuilt = false; }
 
 // A hash change loaded another fiddle: its schema is not in the current session, a pending
 // autorun was meant for the old link, and "Open in playground" must carry the new fragment.
@@ -593,7 +609,7 @@ async function runBatchQuery(query) {
   setRunningUI(true);
   setStateBadge('running', 'live');
   try {
-    const res = await fetch(api(`/api/sessions/${sessionId}/execute`), {
+    const res = await fetch(sessionApi(`/api/sessions/${sessionId}/execute`), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sql: query, mode: 'BATCH' })
     });
@@ -624,7 +640,7 @@ async function runStreamingQuery(query) {
   startThroughput();
   let firstRow = true;
   try {
-    const res = await fetch(api(`/api/sessions/${sessionId}/execute/stream`), {
+    const res = await fetch(sessionApi(`/api/sessions/${sessionId}/execute/stream`), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sql: query, mode: 'STREAMING' }),
       signal: activeStreamController.signal
@@ -742,7 +758,7 @@ async function fetchPlan(query, mode) {
   if (activeTab === 'graph') renderActiveView();
   let next;
   try {
-    const res = await fetch(api(`/api/sessions/${sessionId}/explain`), {
+    const res = await fetch(sessionApi(`/api/sessions/${sessionId}/explain`), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sql: query, mode })
     });
@@ -1400,7 +1416,7 @@ async function startTimeline(query) {
   if (activeTab === 'timeline') renderActiveView();
   const fail = (error, code, info = null) => { if (TL.controller === controller) Object.assign(TL, { status: 'error', error, code, info, controller: null }); };
   try {
-    const res = await fetch(api(`/api/sessions/${sessionId}/timeline/stream`), {
+    const res = await fetch(sessionApi(`/api/sessions/${sessionId}/timeline/stream`), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sql: query, mode: 'STREAMING' }), signal: controller.signal
     });
@@ -1559,7 +1575,7 @@ let confirmingDrop = null;    // table name whose drop confirm is open
 async function refreshSchemaBrowser() {
   if (!sessionId) return;
   try {
-    const res = await fetch(api(`/api/sessions/${sessionId}/tables`));
+    const res = await fetch(sessionApi(`/api/sessions/${sessionId}/tables`));
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     schemaTables = data.tables || [];
@@ -1621,7 +1637,7 @@ async function dropTable(name) {
   if (card) card.classList.add('is-dropping');
   await new Promise((r) => setTimeout(r, 320));
   try {
-    const res = await fetch(api(`/api/sessions/${sessionId}/execute`), {
+    const res = await fetch(sessionApi(`/api/sessions/${sessionId}/execute`), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sql: 'DROP TEMPORARY TABLE IF EXISTS `' + name + '`', mode: getMode() })
     });

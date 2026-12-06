@@ -18,7 +18,10 @@ import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.emptyOrNullString;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @QuarkusTest
@@ -37,6 +40,18 @@ class SessionResourceTest {
         given().when().post("/api/sessions")
                 .then().statusCode(201)
                 .body("sessionId", is("abc-123"));
+    }
+
+    /** Phase 2 accepts placement=remote and ignores it: a local session, no apiBase. */
+    @Test
+    void placementRemoteIsAcceptedAndIgnored() {
+        when(sessionManager.createSession()).thenReturn("abc-123");
+
+        given().when().post("/api/sessions?placement=remote")
+                .then().statusCode(201)
+                .body("sessionId", is("abc-123"))
+                .body("apiBase", nullValue());
+        verify(sessionManager, times(1)).createSession();
     }
 
     /**

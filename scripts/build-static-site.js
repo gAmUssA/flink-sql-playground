@@ -12,8 +12,8 @@
  *   - sets <base href> to base-path so assets and share links resolve under it
  *   - writes js/config.js with window.API_BASE = api-origin
  *   - adds the backend CSP from application.properties as a <meta> tag (a static host
- *     sends no headers), with api-origin added to connect-src and frame-ancestors removed
- *     (browsers ignore it in <meta>)
+ *     sends no headers), with api-origin and the session workers (https://*.sql.selectstar.stream,
+ *     ADR 0011) in connect-src and frame-ancestors removed (browsers ignore it in <meta>)
  *   - does the same to embed.html, the page other sites iframe (GitHub Pages sends no framing
  *     headers, so it can be framed as it is; see docs/adr/0008-embed-mode.md)
  *   - copies index.html to 404.html so /f/<code> links fall back to the app
@@ -31,6 +31,9 @@ const PROPERTIES = path.join(REPO, 'src/main/resources/application.properties');
 const CSP_KEY = 'quarkus.http.header."Content-Security-Policy".value=';
 const BASE_TAG = '<base href="/" />';
 const EDITOR_BUNDLE = 'js/editor.bundle.js';
+// Where a create may place a session (ADR 0011). The page's CSP is fixed when it loads, so the
+// workers are allowed before any exists.
+const WORKER_ORIGINS = 'https://*.sql.selectstar.stream';
 
 function readCsp(propertiesText) {
   const line = propertiesText.split('\n').find((l) => l.startsWith(CSP_KEY));
@@ -38,12 +41,17 @@ function readCsp(propertiesText) {
   return line.slice(CSP_KEY.length).trim();
 }
 
-/** Returns the CSP for a <meta> tag: api origin in connect-src, frame-ancestors removed. */
+/** Returns the CSP for a <meta> tag: api origin and workers in connect-src, frame-ancestors removed. */
 function metaCsp(headerCsp, apiOrigin) {
+  const withSources = (d) => {
+    const sources = d.split(/\s+/).slice(1);
+    const add = [WORKER_ORIGINS, apiOrigin].filter((o) => !sources.includes(o));
+    return [d, ...add].join(' ');
+  };
   const directives = headerCsp.split(';').map((d) => d.trim()).filter(Boolean)
     .filter((d) => !d.startsWith('frame-ancestors'))
-    .map((d) => (d.startsWith('connect-src') ? `${d} ${apiOrigin}` : d));
-  if (!directives.some((d) => d.startsWith('connect-src'))) directives.push(`connect-src 'self' ${apiOrigin}`);
+    .map((d) => (d.startsWith('connect-src') ? withSources(d) : d));
+  if (!directives.some((d) => d.startsWith('connect-src'))) directives.push(withSources("connect-src 'self'"));
   return directives.join('; ');
 }
 
@@ -106,4 +114,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { build, metaCsp, readCsp, transformIndex, validateArgs };
+module.exports = { build, metaCsp, readCsp, transformIndex, validateArgs, WORKER_ORIGINS };
