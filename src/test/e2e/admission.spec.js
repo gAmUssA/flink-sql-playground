@@ -129,21 +129,28 @@ for (const host of HOSTS) {
 }
 
 /* ---------------- The waiting room (docs/design/admission-ux.md) ---------------- */
+// Every waiting-room test runs on a paused page clock (Playwright's clock, installed and paused before
+// the page loads). No retry, countdown, budget or reminder moves until the test advances the clock, so
+// each state holds while the test asserts it. The stubbed API answers in real time: `advance` moves the
+// clock by at most one delay and waits until the create that fired has its answer handled. Once a seat
+// is granted, a test may resume the clock so the run renders its rows (rendering waits on animation
+// frames).
 
 const FULL = { status: 429, code: 'SESSION_LIMIT_EXCEEDED', error: 'Maximum number of concurrent sessions (10) reached' };
 const RATE = { status: 429, code: 'RATE_LIMITED', error: 'Too many requests. Try again in 1 second.' };
+const T0 = Date.UTC(2026, 0, 5, 9, 0, 0); // a fixed instant for the page clock; nothing asserts a date
 
 /**
- * Answers each create with what `decide(n)` returns for the n-th one: 'ok' (the stub's 201) or an
- * error answer { status, code, error, retryAfter }. Returns the times the creates arrived.
+ * Answers each create with what `decide(n)` returns for the n-th one: 'ok' (the stub's 201), 'pass'
+ * (the route after this one), or an error answer { status, code, error, retryAfter }.
  */
 function controlCreates(page, decide) {
   const times = [];
   const routed = page.route(isCreate, (route) => {
     if (route.request().method() !== 'POST') return route.fallback();
-    times.push(Date.now());
+    times.push(times.length + 1);
     const a = decide(times.length);
-    if (a === 'ok') return route.fallback();
+    if (a === 'ok' || a === 'pass') return route.fallback();
     const headers = { ...CORS, ...(a.retryAfter === undefined ? {} : { 'Retry-After': String(a.retryAfter) }) };
     return route.fulfill({ status: a.status, contentType: 'application/json', headers, body: JSON.stringify({ error: a.error, code: a.code }) });
   });
@@ -151,41 +158,78 @@ function controlCreates(page, decide) {
 }
 
 /**
- * Records every text the status line shows, in order, as window.__status. Pins the client's jitter
- * to 0, so a delay is exactly Retry-After (or the default).
+ * Page-side records, set up before the app runs:
+ *   window.__status  each new text the status line shows, in order;
+ *   window.__writes  every write to the status line, as [page clock ms, text];
+ *   window.__creates the creates the page sent.
+ * Pins the client's jitter to 0, so a delay is exactly Retry-After (or the default).
  */
-function recordStatus(page, budgetMs) {
+function instrument(page, budgetMs) {
   return page.addInitScript((budget) => {
     window.ADMISSION_JITTER = 0;
     if (budget) window.ADMISSION_BUDGET_MS = budget;
     window.__status = [];
+    window.__writes = [];
+    window.__creates = 0;
+    const realFetch = window.fetch;
+    window.fetch = function (input, init) {
+      const url = String(input instanceof Request ? input.url : input);
+      if (init && init.method === 'POST' && /\/api\/sessions(\?|$)/.test(url)) window.__creates++;
+      return realFetch.apply(this, arguments);
+    };
     document.addEventListener('DOMContentLoaded', () => {
       const el = document.getElementById('status-text');
       const note = () => { if (window.__status[window.__status.length - 1] !== el.textContent) window.__status.push(el.textContent); };
       note();
-      new MutationObserver(note).observe(el, { childList: true, characterData: true, subtree: true });
+      new MutationObserver((records) => {
+        for (const r of records) for (const n of r.addedNodes) window.__writes.push([Math.round(performance.now()), n.textContent]);
+        note();
+      }).observe(el, { childList: true, characterData: true, subtree: true });
     });
   }, budgetMs || 0);
 }
 const statusLog = (page) => page.evaluate(() => window.__status);
+const creates = (page) => page.evaluate(() => window.__creates);
+
+/** Waits until no create is in flight: the last answer has been handled and is on screen. */
+async function answered(page) {
+  await expect.poll(() => page.evaluate(() => !(ADM.wait && ADM.wait.trying))).toBe(true);
+}
+
+/** Moves the paused page clock on by `ms`; a create that fires meanwhile is answered before this returns. */
+async function advance(page, ms) {
+  const before = await creates(page);
+  await page.clock.runFor(ms);
+  if ((await creates(page)) > before) await answered(page);
+}
 
 /**
- * Opens the page with creates answered by `decide`. The SPA starts its wait at load, the embed on Run.
- * `clock`: install Playwright's fake clock first (it runs on its own until a test jumps it forward).
+ * Opens the page, its clock paused, with creates answered by `decide`. The SPA starts its wait at
+ * load, the embed on Run. `before` adds routes that win over the create control.
  */
-async function openWaiting(page, host, target, decide, { budgetMs, clock = false } = {}) {
+async function openWaiting(page, host, target, decide, { budgetMs, before = async () => {} } = {}) {
+  await page.clock.install({ time: T0 });
+  await page.clock.pauseAt(T0 + 1000);
   let control;
-  if (clock) await page.clock.install();
   const opened = await open(page, host, target, async (p) => {
-    await recordStatus(p, budgetMs);
+    await instrument(p, budgetMs);
     control = controlCreates(p, decide);
     await control.routed;
+    await before(p);
   });
+  if (target.name === 'SPA') await answered(page);
   return { ...opened, times: control.times };
 }
 
 const card = (page) => page.locator('#results-container .adm');
 const runLabel = (page) => page.locator('#run-query-btn .run-label');
+const nextTry = (page) => card(page).locator('.adm-next-txt');
+
+/** Presses Run and waits for the answer to the create it may send. */
+async function pressRun(page) {
+  await page.locator('#run-query-btn').click();
+  await answered(page);
+}
 
 for (const host of HOSTS) {
   for (const target of PAGES_UNDER_TEST) {
@@ -194,7 +238,7 @@ for (const host of HOSTS) {
 
     test(`${label}: every seat taken, the page waits for Retry-After, then the seat runs the query`, async ({ page }) => {
       let open = false;
-      const { calls, times } = await openWaiting(page, host, target, () => (open ? 'ok' : { ...FULL, retryAfter: 1 }));
+      const { calls } = await openWaiting(page, host, target, () => (open ? 'ok' : { ...FULL, retryAfter: 1 }));
       if (spa) {
         // The load-time wait: nothing pending, so the card offers "Stop trying" and Run stays Run.
         await expect(card(page)).toContainText('Every seat is taken');
@@ -202,18 +246,21 @@ for (const host of HOSTS) {
         await expect(page.locator('[data-adm-stop]')).toBeVisible();
         await expect(runLabel(page)).toHaveText('Run Query');
       }
-      await page.locator('#run-query-btn').click();
+      await pressRun(page);
       await expect(card(page)).toContainText('Every seat is taken');
       await expect(page.locator('#status-text')).toHaveText('Every seat is taken. Waiting for one…');
       await expect(runLabel(page)).toHaveText('Cancel');
       await expect(page.locator('[data-adm-stop]')).toHaveCount(0);
       // Retry-After was read (cross-origin too): 1 s, not the 10 s default.
-      await expect(card(page).locator('.adm-next-txt')).toHaveText(/^(Next try in 1 s|Trying now…)$/);
-      await expect.poll(() => times.length).toBeGreaterThan(1);
-      // The status says nothing new while the countdown ticks.
-      const said = await page.locator('#status-text').textContent();
-      await page.waitForTimeout(1300);
-      await expect(page.locator('#status-text')).toHaveText(said);
+      await expect(nextTry(page)).toHaveText('Next try in 1 s');
+      const tries = await creates(page);
+      await advance(page, 1000);
+      expect(await creates(page)).toBe(tries + 1);
+      await expect(nextTry(page)).toHaveText('Next try in 1 s');
+      // A retry with the same answer says nothing new.
+      await advance(page, 1000);
+      expect(await creates(page)).toBe(tries + 2);
+      await expect(page.locator('#status-text')).toHaveText('Every seat is taken. Waiting for one…');
       // The editor stays usable: what runs is its text when the seat comes.
       await page.evaluate(() => queryEditor.setValue('-- edited while waiting\nSELECT * FROM orders'));
       const sent = [];
@@ -222,7 +269,9 @@ for (const host of HOSTS) {
         if (sql && !/^\s*CREATE/i.test(sql)) sent.push(sql); // the embed builds its schema first
       });
       open = true;
-      await expect(page.locator('.rv-table tbody tr')).toHaveCount(5, { timeout: 10000 });
+      await advance(page, 1000);
+      await page.clock.resume();
+      await expect(page.locator('.rv-table tbody tr')).toHaveCount(5);
       expect(sent).toEqual(['-- edited while waiting\nSELECT * FROM orders']);
       const log = await statusLog(page);
       const found = log.indexOf('Seat found. Running your query…');
@@ -237,47 +286,57 @@ for (const host of HOSTS) {
 
     test(`${label}: rate limited, the page says why, retries by itself and runs`, async ({ page }) => {
       const { times } = await openWaiting(page, host, target, (n) => (n <= 2 ? { ...RATE, retryAfter: 1 } : 'ok'));
-      if (!spa) await page.locator('#run-query-btn').click();
-      else {
-        await expect(card(page)).toContainText('Too many requests');
-        await page.locator('#run-query-btn').click();
-      }
+      if (spa) await expect(card(page)).toContainText('Too many requests');
+      await pressRun(page);
       await expect(card(page)).toContainText('Too many requests');
       await expect(page.locator('#status-text')).toHaveText('Too many requests. Retrying by itself…');
-      await expect(page.locator('.rv-table tbody tr')).toHaveCount(5, { timeout: 10000 });
+      await expect(nextTry(page)).toHaveText('Next try in 1 s');
+      await advance(page, 1000);
+      expect(times.length).toBe(2);
+      await expect(card(page)).toContainText('Too many requests');
+      await advance(page, 1000);
       expect(times.length).toBe(3);
+      await page.clock.resume();
+      await expect(page.locator('.rv-table tbody tr')).toHaveCount(5);
       expect(await statusLog(page)).toContain('Too many requests. Retrying by itself…');
     });
 
     test(`${label}: a wait that runs out of budget gives up calmly, and Try again keeps what was pending`, async ({ page }) => {
       let open = false;
       const { calls } = await openWaiting(page, host, target, () => (open ? 'ok' : { ...FULL, retryAfter: 1 }), { budgetMs: 2500 });
-      if (!spa) await page.locator('#run-query-btn').click();
-      await expect(card(page)).toContainText('No seat freed up', { timeout: 10000 });
+      if (!spa) await pressRun(page);
+      // Tries at 0, 1 and 2 s; at 2 s less than 1 s of the 2.5 s budget is left.
+      await advance(page, 1000);
+      await expect(card(page)).toContainText('Every seat is taken');
+      await advance(page, 1000);
+      await expect(card(page)).toContainText('No seat freed up');
       await expect(page.locator('#status-text')).toHaveText('No seat freed up. Press Run to try again.');
       await expect(page.locator('#tb-status')).toHaveClass(/st-stopped/);
       await expect(runLabel(page)).toHaveText('Run Query');
       const tryAgain = page.locator('[data-adm-retry]');
       await expect(tryAgain).toBeVisible();
       open = true;
-      await tryAgain.click();
       if (spa) {
         // The load-time wait had nothing pending: Try again gets a session and runs nothing.
+        await tryAgain.click();
+        await answered(page);
         await expect(page.locator('#status-text')).toHaveText(/Session ready/);
         await expect(card(page)).toHaveCount(0);
-        await page.waitForTimeout(500);
+        await page.clock.runFor(5000);
         expect(calls.filter((c) => /\/execute(\/stream)?$/.test(c.url.pathname))).toEqual([]);
         await expect(page.locator('#run-query-btn')).toBeFocused();
       } else {
         // The embed's wait came from Run: Try again runs it.
-        await expect(page.locator('.rv-table tbody tr')).toHaveCount(5, { timeout: 10000 });
+        await page.clock.resume();
+        await tryAgain.click();
+        await expect(page.locator('.rv-table tbody tr')).toHaveCount(5);
       }
     });
 
     test(`${label}: Cancel stops the wait and keeps the editor; Mod-Enter never cancels`, async ({ page }) => {
-      const { times } = await openWaiting(page, host, target, () => ({ ...FULL, retryAfter: 2 }));
+      await openWaiting(page, host, target, () => ({ ...FULL, retryAfter: 2 }));
       if (spa) await expect(card(page)).toContainText('Every seat is taken');
-      await page.locator('#run-query-btn').click();
+      await pressRun(page);
       await expect(runLabel(page)).toHaveText('Cancel');
       // The shortcut in the editor runs, but it never cancels a wait.
       await page.locator('#query-editor .cm-content').click();
@@ -292,28 +351,29 @@ for (const host of HOSTS) {
       await expect(page.locator('#results-container')).toContainText('No rows yet');
       await expect(page.locator('#run-query-btn')).toBeFocused();
       await expect(page.locator('#query-editor .cm-content')).toContainText(/SELECT/i);
-      const tries = times.length;
-      await page.waitForTimeout(2600);
-      expect(times.length, 'no try after Cancel').toBe(tries);
+      const tries = await creates(page);
+      await page.clock.runFor(10000);
+      expect(await creates(page), 'no try after Cancel').toBe(tries);
     });
 
     test(`${label}: a 429 without Retry-After (an older server) waits the default 10 s`, async ({ page }) => {
-      const { times } = await openWaiting(page, host, target, (n) => (n === 1 || (spa && n === 2) ? FULL : 'ok'), { clock: true });
+      const { times } = await openWaiting(page, host, target, (n) => (n === 1 || (spa && n === 2) ? FULL : 'ok'));
       if (spa) await expect(card(page)).toContainText('Every seat is taken');
-      await page.locator('#run-query-btn').click();
+      await pressRun(page);
       if (spa) {
-        // The load-time wait is already counting down: jump to its next try, which is full again.
-        await page.clock.fastForward(10000);
-        await expect.poll(() => times.length).toBe(2);
+        // The load-time wait is already counting down: its next try is full again.
+        await advance(page, 10000);
+        expect(times.length).toBe(2);
       }
-      await expect(card(page).locator('.adm-next-txt')).toHaveText('Next try in 10 s');
+      await expect(nextTry(page)).toHaveText('Next try in 10 s');
       const before = times.length;
-      await page.clock.fastForward(9000);
-      await expect(card(page).locator('.adm-next-txt')).toHaveText('Next try in 1 s');
+      await advance(page, 9000);
+      await expect(nextTry(page)).toHaveText('Next try in 1 s');
       expect(times.length, 'no try before the 10 s are up').toBe(before);
-      await page.clock.fastForward(1000);
-      await expect(page.locator('.rv-table tbody tr')).toHaveCount(5);
+      await advance(page, 1000);
       expect(times.length).toBe(before + 1);
+      await page.clock.resume();
+      await expect(page.locator('.rv-table tbody tr')).toHaveCount(5);
     });
   }
 }
@@ -323,6 +383,18 @@ for (const host of HOSTS) {
 const { measureContrast } = require('./contrast');
 const NEW_TEXT = ['.adm .rv-empty-label', '.adm .rv-empty-hint', '.adm-next-txt', '.adm-next-txt b', '.adm-meta',
   '[data-adm-stop]', '[data-adm-retry]', '#status-text', '#run-query-btn.is-waiting .run-label', '#sb-state'];
+
+/** A route that holds every run whose SQL starts with "-- hold" until the test calls release(). */
+function holdRuns(page) {
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const routed = page.route((u) => /\/execute(\/stream)?$/.test(u.pathname), async (route) => {
+    if (/-- hold/.test(route.request().postData() || '')) await held;
+    return route.fallback();
+  });
+  return { routed, release: () => release() };
+}
+
 for (const theme of ['nebula', 'carbon', 'cobalt']) {
   for (const target of PAGES_UNDER_TEST) {
     test(`${target.name}, ${theme}: the waiting, gave-up and seat-found states keep 4.5:1`, async ({ page }) => {
@@ -331,7 +403,9 @@ for (const theme of ['nebula', 'carbon', 'cobalt']) {
       let mode = 'full';
       const host = HOSTS[0];
       const embedTarget = { ...target, path: target.name === 'embed' ? `/embed.html?theme=${theme}` : target.path };
-      await openWaiting(page, host, embedTarget, () => (mode === 'ok' ? 'ok' : { ...FULL, retryAfter: 1 }), { budgetMs: 4000, clock: true });
+      let hold;
+      await openWaiting(page, host, embedTarget, () => (mode === 'ok' ? 'ok' : { ...FULL, retryAfter: 1 }),
+        { budgetMs: 4000, before: async (p) => { hold = holdRuns(p); await hold.routed; } });
       const measure = async (state) => {
         const found = await page.evaluate(([sels, fn]) => {
           const m = new Function(`return (${fn})`)();
@@ -345,42 +419,45 @@ for (const theme of ['nebula', 'carbon', 'cobalt']) {
         await expect(page.locator('[data-adm-stop]')).toBeVisible();
         await measure('full, nothing pending');
       }
-      await page.locator('#run-query-btn').click();
+      await pressRun(page);
       await expect(runLabel(page)).toHaveText('Cancel');
       await expect(page.locator('.adm-meta')).toBeVisible();
       await measure('full, Run pending (Cancel)');
-      await page.clock.fastForward(4500); // past the 4 s budget
+      // Tries every second until the 4 s budget runs out.
+      for (let i = 0; i < 4; i++) await advance(page, 1000);
       await expect(page.locator('[data-adm-retry]')).toBeVisible();
       await measure('gave up');
-      // Seat found: a wait of 2 s or more earns it, and a run held for 1.5 s keeps the card on screen.
-      await page.route((u) => /\/execute(\/stream)?$/.test(u.pathname), async (route) => {
-        if (/-- hold/.test(route.request().postData() || '')) await new Promise((r) => setTimeout(r, 1500));
-        return route.fallback();
-      });
+      // Seat found: a wait of 2 s or more earns it; the held run keeps the card on screen.
       await page.evaluate(() => queryEditor.setValue('-- hold\nSELECT * FROM orders'));
-      await page.locator('#run-query-btn').click();
+      await pressRun(page);
       await expect(runLabel(page)).toHaveText('Cancel');
+      await advance(page, 1000);
+      await advance(page, 1000);
       mode = 'ok';
-      await page.clock.fastForward(2500); // the next try comes after a wait long enough for "Seat found"
+      await advance(page, 1000);
       await expect(card(page)).toContainText('Seat found');
       await measure('seat found');
+      hold.release();
     });
   }
 }
 
 test('a seat granted to a Run that does not run leaves no "Seat found" behind', async ({ page }) => {
   let open = false;
-  await openWaiting(page, HOSTS[0], PAGES_UNDER_TEST[0], () => (open ? 'ok' : { ...FULL, retryAfter: 1 }), { clock: true });
+  await openWaiting(page, HOSTS[0], PAGES_UNDER_TEST[0], () => (open ? 'ok' : { ...FULL, retryAfter: 1 }));
   await expect(card(page)).toContainText('Every seat is taken');
-  await page.locator('#run-query-btn').click();
+  await pressRun(page);
   await expect(runLabel(page)).toHaveText('Cancel');
-  // The editor is emptied while the Run waits: the seat comes, nothing runs.
+  // The editor is emptied while the Run waits; the seat comes after more than 2 s, and nothing runs.
   await page.evaluate(() => queryEditor.setValue(''));
+  await advance(page, 1000);
+  await advance(page, 1000);
   open = true;
-  await page.clock.fastForward(2500);
+  await advance(page, 1000);
   await expect(page.locator('#status-text')).toHaveText('No query to execute');
   await expect(card(page)).toHaveCount(0);
   // The next Run is an ordinary one: its own "Compiling plan…", no "Seat found" card.
+  await page.clock.resume();
   await page.evaluate(() => queryEditor.setValue('SELECT * FROM orders'));
   await page.evaluate(() => { window.__status = []; });
   await page.locator('#run-query-btn').click();

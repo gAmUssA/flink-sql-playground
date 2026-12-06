@@ -1,11 +1,11 @@
 ---
 # flink-sql-playground-57aq
 title: 'Scale-out phase 2: atomic session cap, Retry-After and a waiting room'
-status: completed
+status: in-progress
 type: task
 priority: normal
 created_at: 2026-12-06T06:42:19Z
-updated_at: 2026-12-06T08:16:44Z
+updated_at: 2026-12-06T09:42:59Z
 parent: flink-sql-playground-yz6o
 ---
 
@@ -44,3 +44,15 @@ Old = a page loaded before phase 2 (never sends placement=remote); new = phase 2
 - Inert remote placement: every create is `POST /api/sessions?placement=remote` (accepted and ignored by the server); session calls go to `sessionApiBase = apiBase || controlApiBase`; `apiBase` only from `^https://w[0-9]+\.sql\.selectstar\.stream$`; CSP `connect-src 'self' https://*.sql.selectstar.stream` in `application.properties` and the Pages build, both pages.
 - Waiting room (docs/design/admission-ux.md): `js/admission.js` holds the decisions (event by body code, Retry-After clamp and jitter, 180 s budget, 90 s waking-only budget); `js/app.js` runs one wait for the SPA and the embed, with Waking, Full, Rate limited, Gave up and Seat found cards, Run as Cancel, Stop trying and Try again, one announcement per state. The embed still opens no session before Run. CSS from the prototype is in `css/style.css`.
 - Tests: `admission.test.js` (node), `admission.spec.js` (Playwright, both pages on the backend-served host and the Pages build with a cross-origin API_BASE, Chromium and WebKit).
+
+## Review round 2 (Codex code review, UI design QA of acbabb3)
+
+- [x] Codex 2: admission browser tests on a paused page clock, each state held while asserted
+- [ ] Codex 1: a create whose 201 body read fails (abort, network) retries; invalid complete JSON still fails
+- [ ] B1: one "Still waiting for a seat." a minute, no repeated state sentence after it
+- [ ] B2: focus in the card follows the wait's end (seat: Run; give-up: Try again) and a Full to Rate limited redraw
+- [ ] B3: the embed keeps focus on Try again after a give-up
+- [ ] B4: the icon tile is still under prefers-reduced-motion in every state
+- [ ] B5: aria-disabled on Run while a press is ignored
+- [ ] Advisories 1, 3, 4, 5: card copy for a pending build and an idle rate limit, title on #tb-status, short-pane hint, "rate limited" badge
+- [ ] Spec and prototype corrections in docs/design/admission-ux.md and admission-ux/prototype.html
