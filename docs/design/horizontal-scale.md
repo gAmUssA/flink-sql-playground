@@ -1,6 +1,8 @@
 # Horizontal scale for the Flink SQL Playground
 
-Status: proposed (see [ADR 0011](../adr/0011-scale-out-with-addressable-workers.md)). Date: 2026-12-06.
+Status: the operator chose Railway on 2026-12-06. Phases 0 to 2 are accepted; phase 3 (option F) is the
+planned direction, gated by the spike in bean `thh4`. See
+[ADR 0011](../adr/0011-scale-out-with-addressable-workers.md). Date: 2026-12-06.
 Bean: `flink-sql-playground-yz6o`. Every platform or price fact links its source; all sources were read
 on 2026-12-06 unless a line says otherwise.
 
@@ -10,9 +12,10 @@ as capacity.
 
 ## TL;DR
 
-1. Today's service is bigger than the brief assumed. Production already allows about **30 sessions**,
-   not 8, and wakes from sleep in **about 3.7 s**, not 40 s (see "Facts checked"). In the log sample it
-   carried at most 4 sessions at once, so CPU per session is not measured yet.
+1. Today's service is bigger than the brief assumed. Production allows about **30 sessions** (inferred
+   from 60 MiniCluster slots), not 8, expires idle sessions after **1 minute**, and wakes from sleep in
+   **about 3.7 s**, not 40 s (see "Facts checked"). In the sampled logs it carried at most 4 sessions at
+   once, so CPU per session is not measured yet.
 2. **Phase 0: scale up first.** Fix the batch hang (bean `483m`), turn the load test into a gate (bean
    `zd23`), measure, then raise the one service to 8 vCPU / 8 GB. Railway bills used CPU and memory, not
    the limit, so a bigger limit costs nothing while idle. That probably covers 50 sessions on one
@@ -20,11 +23,13 @@ as capacity.
 3. **Phase 1: make sessions rebuildable.** The client keeps a journal of the DDL it ran and replays it
    when the server answers `SESSION_NOT_FOUND`. This helps the single replica today: deploys, sleep and
    idle expiry stop losing the user's tables. It is the recovery layer under any placement scheme.
-4. **Phase 2: admission control.** At capacity the server says when to come back (`Retry-After`), and
-   the SPA and the embed show a waiting state that retries by itself.
+4. **Phase 2: admission control.** The session cap becomes atomic. At capacity the server keeps its
+   `429 SESSION_LIMIT_EXCEEDED` answer and adds `Retry-After` (exposed to cross-origin pages), and the
+   SPA and the embed show a waiting state that retries by itself.
 5. **Phase 3: addressable workers on Railway.** Run N copies of the app as N separate Railway services
    (`w1` to `wN`), each with one replica, its own domain and its own app sleep. `w1` serves the page and
-   creates sessions. When `w1` is full it forwards the create call over Railway's private network to
+   is the only public way to create a session; the other workers create only on an authenticated
+   internal call from `w1`. When `w1` is full it forwards the create call over Railway's private network to
    `w2`, and so on. The answer carries `apiBase`, and the client sends that session's calls straight to
    its worker. Idle workers sleep on their own, so unused capacity costs nothing. No sticky sessions, no
    shared session store and no new vendor are needed.
@@ -39,10 +44,10 @@ as capacity.
 | idle (asleep) | $0 compute | ~$0.0025 (stopped rootfs, $1.80/month) | n/a |
 | 8 | $0.041 | $0.183 | $0.0051 |
 | 50 | $0.195 | $0.367 | $0.0039 |
-| 200 | $0.738 | $1.467 | $0.0037 |
+| 200 | $0.739 | $1.466 | $0.0037 |
 
-All loaded rows rest on the estimates in "Cost". A 2-hour, 50-person workshop costs about $0.40 of
-Railway usage, which is inside the plan's included usage credit.
+All loaded rows rest on the estimates in "Cost"; every figure comes from one script (Appendix A). A
+2-hour, 50-person workshop costs about $0.39 of Railway usage, which is inside the plan's included usage credit.
 
 ## Facts checked (brief versus code versus production)
 
@@ -50,26 +55,32 @@ Railway usage, which is inside the plan's included usage credit.
 |---|---|---|---|
 | One replica, `us-west1`, 4 vCPU / 4 GB, app sleep on | Same (`.railway/railway.ts`) | `multiRegionConfig: us-west1: 1`, limits 4 vCPU / 4,000,000,000 B, `sleepApplication: true`. The live deployment reports region **`us-west2`**. | Railway MCP `describe-service`, `list-deployments` |
 | Heap `-Xmx2048m` | Same (`Dockerfile` ENTRYPOINT and AOT training) | n/a | `Dockerfile` |
-| Cold start about 40 s | Not in `docs/STARTUP.md`. 40 s is the embed's wake **retry budget**: 8 attempts of up to 10 s with 5 s pauses (`app.js` `WAKE_ATTEMPTS`). Locally, process start to first result takes 2.37 s (STARTUP.md). | Edge-measured wake from sleep: **3.7 s typical, 2.6 to 4.8 s** over 25 wakes in an HTTP log sample (60 slowest requests, Dec 2 to Dec 6). The edge retries `connection refused` 6 to 7 times while the JVM boots. Quarkus `started in` 2.0 to 2.9 s; MiniCluster up in 0.7 to 1.2 s; first execute after wake 2.36 s. | Railway HTTP logs (`upstreamErrors`, `totalDuration`), deploy logs |
-| `flink.max-sessions=8`, idle timeout 3 m | The values in `application.properties` (`FlinkProperties` falls back to 3 and 15 m only when unset; `app.js` comments still say "15 idle minutes") | The MiniCluster starts with **`slots=60`**. Slots default to 2 × `maxSessions`, and no cluster-slots variable is set, so `FLINK_MAX_SESSIONS` is very likely **30**. `FLINK_SESSION_IDLE_TIMEOUT` is also overridden, value not read. Variable values were not read on purpose: `list-variables` also returns the database password. | deploy log line `Shared MiniCluster started … [slots=60, network=64m, managed/slot=32m]`; variable names from `describe-service` |
+| Cold start about 40 s | Not in `docs/STARTUP.md`. 40 s is roughly the embed's wake **retry window** when attempts fail fast (7 pauses × 5 s = 35 s plus request time); if every attempt runs to its 10 s timeout the bound is 8 × 10 + 7 × 5 = **115 s** (`app.js` `WAKE_ATTEMPTS`, `WAKE_ATTEMPT_MS`, `WAKE_PAUSE_MS`). Locally, process start to first result takes 2.37 s (STARTUP.md). | Edge-measured wake from sleep: **3.7 s typical, 2.6 to 4.8 s** over 25 wakes in an HTTP log sample (60 slowest requests, Dec 2 to Dec 6). The edge retries `connection refused` 6 to 7 times while the JVM boots. Quarkus `started in` 2.0 to 2.9 s; MiniCluster up in 0.7 to 1.2 s; first execute after wake 2.36 s. | Railway HTTP logs (`upstreamErrors`, `totalDuration`), deploy logs |
+| `flink.max-sessions=8`, idle timeout 3 m | The values in `application.properties` (`FlinkProperties` falls back to 3 and 15 m only when unset; `app.js` comments still say "15 idle minutes") | The MiniCluster starts with **`slots=60`**. Slots default to 2 × `maxSessions`, and no cluster-slots variable is set, so `FLINK_MAX_SESSIONS` is very likely **30** (an inference, not a read value). The idle timeout is **1 min**: `StartupLogger` prints `sessionIdleTimeout=1 min` at every boot. Variable values were not read on purpose: `list-variables` also returns the database password. | deploy log lines `Shared MiniCluster started … [slots=60, network=64m, managed/slot=32m]` and `Flink SQL Fiddle started [… sessionIdleTimeout=1 min]`; variable names from `describe-service` |
 | 32 sessions locally peaked at 1.29 GB resident | DEPLOY.md, same | 7-day memory max 1.35 GB. In a deploy-log sample capped at 200 lines (Nov 30 21:33 to Dec 6 04:57): 59 JVM boots (2 to 18 a day), 83 sessions created, at most **4** active at once. | Railway metrics; deploy logs (`started in`, `Created session … (N active)`) |
 | Rate limits are per-JVM Bucket4j | Same (ADR 0010). No production endpoint is annotated yet. | n/a | `ratelimit/` |
 
 Two findings matter for capacity:
 
+Units: Flink's `32m` is 32 MiB (1,048,576 bytes per MiB) and the JVM's `-Xmx2048m` / `-Xmx4g` are 2 and
+4 GiB, while Railway's limit is decimal (4,000,000,000 bytes). Everything below is converted to decimal GB
+by the calculation script in Appendix A.
+
 - **Managed memory is outside the heap and outside DEPLOY.md's budget.** `SharedMiniCluster` sets the
-  TaskManager's managed memory to 32 MB × slots: 1.92 GB at 60 slots. Flink's `MemoryManager` hands it
-  out on demand, to operators that use managed memory (batch sorts and hash aggregates), so it is a
-  ceiling, not a reservation. At 30 sessions each running one batch job, that is 0.96 GB native on top
-  of the heap. Worst case at the current 4 GB limit: 2.0 heap + 0.38 metaspace + 0.2 AOT cache mapping
-  + 0.96 managed + 0.064 network + ~0.2 threads and OS ≈ 3.8 GB. That is too close to an OOM kill.
-  (Estimate. Phase 0 checks it with Native Memory Tracking under load.)
+  TaskManager's managed memory to 32 MiB × slots: a **2.013 GB** ceiling at 60 slots. Flink's
+  `MemoryManager` hands it out on demand, to operators that use managed memory (batch sorts and hash
+  aggregates), so it is a ceiling, not a reservation. Worst case at today's 4 GB limit with 30 sessions
+  each running one batch job: 2.147 heap + 0.403 metaspace + 0.200 AOT cache mapping + 1.007 managed +
+  0.067 network + ~0.200 threads and OS = **4.024 GB, over the 4.000 GB limit**. Production at 30
+  sessions can therefore be OOM-killed by a room that runs batch queries together. (Estimate: it assumes
+  the heap and metaspace fill to their maxima. Phase 0 checks it with Native Memory Tracking under load.)
 - **At the proposed 8 GB / `-Xmx4g` with a cap of 50 sessions** (100 slots): the managed ceiling is
-  32 MB × 100 = 3.2 GB. With one batch job per session: 4.0 heap + 0.38 + 0.2 + 1.6 managed + 0.13
-  network + ~0.3 ≈ 6.6 GB, which fits. With both slots of every session using managed memory: ≈ 8.2 GB,
-  which does not. Phase 0 either caps managed memory at 16 MB per slot (batch sorts spill earlier) or
-  sets the cap from the NMT measurement. (Estimate.)
-- **Network buffers are fixed at 64 MB for all slots.** That is 2,048 segments of 32 KB. A job with one
+  32 MiB × 100 = 3.355 GB. With one batch job per session: 4.295 heap + 0.403 + 0.200 + 1.678 managed +
+  0.134 network (128 MiB) + ~0.300 = **7.010 GB**, which fits. With both slots of every session using
+  managed memory: **8.687 GB**, which does not. Phase 0 therefore sets managed memory to 16 MiB per slot
+  (batch sorts spill earlier), which brings the 100-slot ceiling back to 7.010 GB, or sets the cap from
+  the NMT measurement. (Estimate.)
+- **Network buffers are fixed at 64 MiB for all slots.** That is 2,048 segments of 32 KiB. A job with one
   exchange needs roughly 10 to 20 segments, so about 100 concurrent shuffling jobs fit before Flink
   fails with "Insufficient number of network buffers". (Estimate; raise `flink.cluster-network-memory`
   along with slots.)
@@ -95,15 +106,15 @@ compute. **Unverified against the invoice**: the operator should check the Usage
 | Resource | Today at 4 vCPU / 4 GB | Measured or estimated | How to measure |
 |---|---|---|---|
 | **CPU in bursts.** Planning and Janino code generation take 0.35 to 0.5 s of one core per query (warm). Streaming jobs use CPU for as long as they run. | 4 vCPU. When 30 people press Run together: 30 × ~0.5 CPU-s spread over 4 cores ≈ 4 s of queueing. Background streaming jobs at an estimated ~0.1 vCPU each: 30 × 0.1 = 3 vCPU. **Likely the first limit.** | Warm query time is measured (STARTUP.md: 0.35 to 0.55 s, Apple Silicon). CPU per running stream is **estimated**. | `load-test.mjs` with an unbounded faker stream profile; watch Railway `CPU_USAGE` and p95 of `batch` |
-| **Native memory** (managed and network, see above) | ~1 GB at 30 sessions all running batch | Estimate | `-XX:NativeMemoryTracking=summary`, `jcmd VM.native_memory` during the load test |
+| **Native memory** (managed and network, see above) | ~1.07 GB at 30 sessions all running batch (1.007 managed + 0.067 network) | Estimate | `-XX:NativeMemoryTracking=summary`, `jcmd VM.native_memory` during the load test |
 | **Heap** | 2 GB. Base RSS after warm-up is 0.77 to 1.1 GB (prod metrics, STARTUP.md). 32 sessions locally peaked at 1.29 GB RSS, which implies about 10 to 15 MB per light session. `FlinkSession`'s comment claims ~50 MB per environment. | The RSS figure is measured, but with tiny queries. The per-session heap for real presets is **estimated at 10 to 50 MB**. | `jcmd GC.heap_info` and `GC.class_histogram` at N = 10, 30 and 50 sessions running presets |
 | **Slots** | 60, two per session | Config | cheap: slots are threads |
 | **Planner threads** | 30 platform threads | Config | not a limit at this scale |
 
 ### Sessions per replica
 
-- **At 4 vCPU / 4 GB:** 30 configured. Memory is near the edge at 30 if every session runs batch at
-  once. Latency for a room that presses Run together is CPU-bound.
+- **At 4 vCPU / 4 GB:** 30 configured. Memory goes over the limit at 30 if every session runs batch at
+  once (4.024 GB estimate above). Latency for a room that presses Run together is CPU-bound.
 - **At 8 vCPU / 8 GB with `-Xmx4g`:** an estimated 40 to 50 active sessions, as long as streaming jobs
   average ≤ 0.1 vCPU each and p95 batch latency stays under ~3 s. This is the phase 0 target, and a
   measurement must confirm it.
@@ -127,30 +138,32 @@ recovery layer, not a placement scheme. The options:
 
 | Option | How | Replica dies | Deploy rolls | Replica sleeps | Scale-in with live sessions | Verdict |
 |---|---|---|---|---|---|---|
-| **A. Scale up one replica** | One bigger JVM | All sessions lost; client rebuilds (phase 1) | All lost; rebuild | All lost (expired anyway: idle 3 m < sleep 5 to 10 m) | n/a | Phase 0. Enough for 50 if measurements agree. No path to 200 within plan limits, and a single failure domain. |
+| **A. Scale up one replica** | One bigger JVM | All sessions lost; client rebuilds (phase 1) | All lost; rebuild | All lost (expired anyway: idle 1 m in production < sleep 5 to 10 m) | n/a | Phase 0. Enough for 50 if measurements agree. No path to 200 within plan limits, and a single failure domain. |
 | **B. Sticky routing at the edge** | Cookie or IP hash | — | — | — | — | **Not available on Railway.** On Cloud Run it is a best-effort cookie. Cookies also fail for the embed on third-party blogs and for the Pages SPA on another site (third-party cookie blocking). |
 | **C. Replica in the session id + edge routing** | `sessionId = <replica>.<uuid>`; an edge rule routes by path | Rebuild | Rebuild | Rebuild | Sessions on the removed replica are lost | Railway edge rules can match a path or header but only block, allow, redirect or set caching; they cannot pick a replica ([edge rules](https://docs.railway.com/networking/edge-rules)). It works on **Fly.io** (`fly-replay: instance=`), see section 6. |
 | **D. Rebuildable sessions only** | Client replays its DDL on every `SESSION_NOT_FOUND` | Fine | Fine | Fine | Fine | With random balancing, misses are (N−1)/N of calls, so every query pays a replay. Use it as the **recovery layer** (phase 1), not as placement. |
 | **E. Router service in front of replicas** | A small proxy service resolves `w.railway.internal` (one AAAA record per replica) and routes by the replica id in the session | Rebuild | Replica IPs change on deploy; router re-resolves | Unclear: the router's private traffic keeps replicas awake. Railway applies app sleep "across all replicas", and per-replica sleep is undocumented. | Railway drains removed replicas; their sessions are lost | Feasible. Private DNS does return every replica's IP ([Railway staff answer](https://station.railway.com/questions/monitoring-replica-instances-89ab96a4); [launch-week post](https://blog.railway.com/p/launch-week-01-horizontal-scaling)). But it adds a third tier that must proxy NDJSON streams and stay awake, plus code we own. |
-| **F. Addressable worker services (recommended)** | N services, one replica each, own domain, own app sleep; `w1` places sessions and returns `apiBase` | That worker's sessions → `SESSION_NOT_FOUND` or 502 → client rebuilds through `w1` | Each worker restarts; its sessions rebuild | Workers sleep only after 5 to 10 min without outbound traffic. **Invariant to keep:** the session idle timeout stays below ~5 min (3 m in `application.properties`; the production override is unread), so a session expires before its worker sleeps. If it does not, replay covers it. | No forced scale-in: unused workers fall asleep, and capacity shrinks by itself | **Recommended.** Uses only documented Railway features: services, private networking that wakes a sleeping service, per-service app sleep. |
+| **F. Addressable worker services (recommended)** | N services, one replica each, own domain, own app sleep; `w1` is the only public session-create path, places sessions and returns `apiBase` | That worker's sessions → `SESSION_NOT_FOUND` or 502 → client rebuilds through `w1` | Each worker restarts; its sessions rebuild | Workers sleep only after 5 to 10 min without outbound traffic. **Invariant to keep:** the session idle timeout stays below ~5 min (1 min in production per `StartupLogger`; 3 m in `application.properties`), so a session expires before its worker sleeps. If it does not, replay covers it. | No forced scale-in: unused workers fall asleep, and capacity shrinks by itself | **Recommended.** Uses only documented Railway features: services, private networking that wakes a sleeping service, per-service app sleep. |
 | **G. Stateless API tier + session workers** | API service stateless; Flink in workers behind a queue | Rebuild | Rebuild | — | — | Same routing problem as E plus an RPC protocol for streaming results. Too much for the gain. Revisit only if Flink moves out of process (an SQL Gateway). |
 
 ### Option F in detail
 
 ```mermaid
 sequenceDiagram
-  participant B as Browser (SPA, Pages or embed)
-  participant W1 as w1 (sql.selectstar.stream)
+  participant B as Browser (SPA or embed, served by w1 or Pages)
+  participant W1 as w1, the control API (window.API_BASE, or same origin)
   participant W2 as w2 (w2.sql.selectstar.stream)
-  B->>W1: POST /api/sessions
+  B->>W1: POST controlApiBase/api/sessions
   alt w1 has a free seat
-    W1-->>B: 201 sessionId w1.uuid, no apiBase (same origin)
+    W1-->>B: 201 sessionId w1.uuid, no apiBase (client uses controlApiBase)
   else w1 full
     W1->>W2: POST /internal/sessions over the private network (wakes w2)
     W2-->>W1: 201 sessionId w2.uuid
     W1-->>B: 201 sessionId w2.uuid, apiBase https://w2.sql.selectstar.stream
-  else every worker full or not ready in time
-    W1-->>B: 503 CAPACITY_FULL, Retry-After 15
+  else every worker full
+    W1-->>B: 429 SESSION_LIMIT_EXCEEDED, Retry-After 15
+  else next worker not ready in time
+    W1-->>B: 503 CAPACITY_WAKING, Retry-After 3
   end
   B->>W2: POST /api/sessions/w2.uuid/execute/stream (direct, CORS)
   W2-->>B: NDJSON rows
@@ -163,22 +176,68 @@ sequenceDiagram
   the private network. A request over the private network wakes a sleeping service
   ([serverless docs](https://docs.railway.com/deployments/serverless#waking-a-service-up)), so the next
   spill does not pay the ~4 s wake.
-- **Internal create.** `/internal/sessions` must not be reachable from the internet. Each worker listens
-  on one port for both public and private traffic, so the endpoint requires a shared token from a
-  Railway variable, and the private `Host` (`*.railway.internal`). `w1` passes the client address in a
-  header that workers trust only on this path.
-- **Client.** `api()` takes a per-session base. Fiddles, build info and the page stay on `w1`. Session
-  calls go to `apiBase`. The client accepts `apiBase` only if it matches a configured worker origin
-  pattern.
+- **One public create path (worker role).** Every worker runs the same app, and today
+  `SessionResource` creates a session on any `POST /api/sessions`. A caller could address `w2`'s public
+  domain directly, skip `w1`'s admission and create-session rate limit, and fill every worker. So each
+  service gets a role (`app.worker.role=front|worker`, a Railway variable):
+  - `front` (`w1`): `POST /api/sessions` admits, creates locally or forwards. It is the only public
+    create path, so `w1`'s in-memory create limit (bean `on62`) is the single, global admission point.
+  - `worker` (`w2…wN`): `POST /api/sessions` answers `403` with code `CREATE_ON_FRONT_ONLY` and creates
+    nothing. Sessions are created only by `POST /internal/sessions`, which requires both a shared token
+    from a Railway variable (compared in constant time) and a private `Host` (`*.railway.internal`).
+    Missing either answers `403` and allocates nothing.
+  - `w1` passes the client address in `X-Playground-Client`, which a worker reads only on an
+    authenticated internal call. On public paths it is ignored, like any other client header.
+  - Tests: direct public create on a `worker` gives 403 and the session count stays 0; internal create
+    with no token, a wrong token, or a valid token but a public `Host` gives 403; a spoofed
+    `X-Playground-Client` on a public path is ignored by the rate limiter; a valid internal call gives
+    201. Per-worker execution limits (bean `weay`) stay per worker, as accepted in section 3.
+- **Client.** `controlApiBase` is today's `window.API_BASE` (empty means the page's own origin when `w1`
+  serves the page; the Pages build sets it to `w1`'s origin). Each session gets
+  `sessionApiBase = response.apiBase || controlApiBase`. A missing `apiBase` never means
+  `location.origin`: on Pages that origin is a static host. Fiddles and build info stay on
+  `controlApiBase`. The client accepts `apiBase` only if it matches a configured worker origin pattern.
+- **CORS.** Cross-origin calls already work: `quarkus.http.cors.origins` defaults to any origin. But
+  `Retry-After` is not a CORS-safelisted response header, so a Pages page (calling `w1`) or any page
+  calling `w2` cannot read it. Every worker sets `quarkus.http.cors.exposed-headers=Retry-After`
+  ([Quarkus CORS](https://quarkus.io/guides/security-cors);
+  [MDN](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Access-Control-Expose-Headers)).
+  If `CORS_ORIGINS` is ever restricted, it must list the origins of the documents that call: the Pages
+  origin and `sql.selectstar.stream`. The embed's iframe document makes the calls, so the framing
+  blog's origin is not needed.
 - **CSP.** The backend's `connect-src 'self'` and the Pages build's `connect-src 'self' <api origin>`
   must allow the worker origins, for `index.html` and `embed.html`: `https://*.sql.selectstar.stream`,
   or a list. `frame-ancestors` is unchanged, and framing stays limited to `/embed.html` (ADR 0008).
-- **Embed (#98).** No session before Run is unchanged. The first Run calls `POST /api/sessions` on the
-  embed's origin, gets `apiBase` and reuses the session for later Runs.
-- **Database.** Only `w1` serves fiddles and runs Flyway (pre-deploy). Workers keep the profile, but
-  their pool has `min-size=0` and is never used, so they open no Supabase connections.
+- **Embed (#98).** No session before Run is unchanged. The first Run calls `POST /api/sessions` on
+  `controlApiBase` (`w1`; on Pages, the configured `API_BASE`), takes `apiBase || controlApiBase` and
+  reuses the session for later Runs.
+- **Database: workers have none.** The image is built with the `supabase` profile (it fixes the JDBC
+  driver at build time), and that profile, `application.properties` and the code would touch the
+  database on a worker unless switched off. Railway services do not share runtime variables, so each
+  worker service sets its own:
+  - `QUARKUS_FLYWAY_MIGRATE_AT_START=false` and
+    `QUARKUS_HIBERNATE_ORM_SCHEMA_MANAGEMENT_STRATEGY=none` (both default to on in
+    `application.properties`; DEPLOY.md sets them on `w1` for the same reason).
+  - `SUPABASE_DB_URL=jdbc:postgresql://127.0.0.1:1/worker-no-db` with placeholder user and password,
+    the same trick the Dockerfile's AOT training uses. No credentials reach a worker, and any accidental
+    database call fails at once instead of opening a pooler connection.
+  - `QUARKUS_DATASOURCE_HEALTH_ENABLED=false`, so no health probe dials the placeholder.
+  - Role `worker`: `/api/fiddles` answers `404` with code `NOT_ON_WORKER`. The client already sends
+    fiddle calls to `controlApiBase`; this makes the boundary hold on the server too.
+  - Validation (phase 3): boot a worker with exactly these variables, create a session through
+    `/internal/sessions`, run a batch and a streaming preset, and check that it booted, ran, and logged
+    no Agroal or Flyway connection attempt. The health check (`/api/build-info`) must pass without a
+    database.
+  `w1` keeps the real Supabase settings, the pre-deploy Flyway command and the fiddle endpoints.
 - **Deploys.** Every worker service builds from the same repo and branch, so a merge restarts all of
   them, and all sessions rebuild once. That is no worse than today, where a deploy drops every session.
+- **A worker fails during a full event.** Its users' clients get `SESSION_NOT_FOUND` or a 502, then ask
+  `w1` for a new session. If no worker has a free seat, `w1` answers `429 SESSION_LIMIT_EXCEEDED` with
+  `Retry-After`. The client keeps its DDL journal and shows the waiting state (phase 2); when a seat
+  frees (an idle session expires after 1 min, a user leaves, or the failed worker comes back), the next
+  retry succeeds, the journal replays and the query runs. To make this rare, the worker list always
+  holds **one spare worker** beyond the expected load: it sleeps, costs nothing until used, and takes
+  the rebuilds of a failed worker at once.
 
 ## 3. Shared state without a new vendor
 
@@ -186,15 +245,15 @@ sequenceDiagram
 |---|---|---|
 | Sessions | No shared store: placement is explicit, and recovery is client replay | — |
 | Session registry | No. The session id carries its worker; a worker answers for its own sessions only | — |
-| Rate limits | **No, for the planned limits.** All session creates enter through `w1`, so a create-session limit there (bean `on62`) is global. Per-session planning limits (bean `weay`) live where the session lives. A client with sessions on two workers gets twice the per-IP execute limit, which is acceptable. | Keep Bucket4j in memory (ADR 0010). Forwarded creates carry the client IP, so `w2` does not bucket every forwarded call under `w1`'s address. |
+| Rate limits | **No, for the planned limits, once the worker role is enforced** (section 2: workers reject public creates). Then all session creates enter through `w1`, so a create-session limit there (bean `on62`) is global. Per-session planning limits (bean `weay`) live where the session lives. A client with sessions on two workers gets twice the per-IP execute limit, which is acceptable. | Keep Bucket4j in memory (ADR 0010). Forwarded creates carry the client IP, so `w2` does not bucket every forwarded call under `w1`'s address. |
 | Rate limits, if they must ever be global per IP | Optional | Bucket4j's PostgreSQL integration: `Bucket4jPostgreSQL.selectForUpdateBasedBuilder(dataSource)` or `.advisoryLockBasedBuilder(dataSource)` ([Bucket4j 8.14.0 reference](https://bucket4j.com/8.14.0/toc.html)). Both lock inside one transaction (`SELECT … FOR UPDATE`, `pg_advisory_xact_lock`), so they work through Supabase's **transaction-mode pooler** on 6543, which the app already uses with `prepareThreshold=0`. Keys are `BIGINT`, so `tier:ip` needs a 64-bit hash. Costs: one database round trip per limited call, and database traffic that briefly blocks app sleep. The artifact name (`bucket4j_jdk17-postgresql`) is inferred from the naming pattern; confirm it in a spike. |
-| Fiddles | Already in Supabase Postgres | Unchanged; only `w1` connects |
+| Fiddles | Already in Supabase Postgres | Unchanged; only `w1` connects. Workers run with a placeholder database URL and reject `/api/fiddles` (section 2). |
 
 **Supabase limits at N workers.** The Nano/free and Micro computes allow **200 pooler clients** and
 **60 direct connections**, with a default pool size of 15
 ([compute and disk](https://supabase.com/docs/guides/platform/compute-and-disk)). The app's pool is at
-most 3 connections per JVM (`application-supabase.properties`). Under option F only `w1` connects, so
-the count stays at 3. Under option E with a Postgres rate-limit store, it is 3 × N clients: 20 replicas
+most 3 connections per JVM (`application-supabase.properties`). Under option F only `w1` connects (workers have
+no database settings, section 2), so the count stays at 3. Under option E with a Postgres rate-limit store, it is 3 × N clients: 20 replicas
 would use 60 of 200. Transaction mode does not support prepared statements; the app already disables
 them ([Supabase connecting](https://supabase.com/docs/guides/database/connecting-to-postgres)).
 
@@ -206,28 +265,67 @@ recommended while nothing needs them.
 ## 4. Admission control at capacity
 
 The server today: `SESSION_LIMIT_EXCEEDED` is HTTP 429 with **no `Retry-After`**
-(`GlobalExceptionHandler`). The full SPA shows "Session limit reached — try later" and stops. The embed
-treats 429 as final.
+(`GlobalExceptionHandler`). The full SPA's `createSession()` shows "Session limit reached — try later" and
+stops. The embed's quiet path treats 429 as final and retries only 502, 503, 504 and network errors.
 
-Design:
+### The cap must be atomic first
 
-- **Server.** "No seat" becomes `503` with code `CAPACITY_FULL` and `Retry-After` (bounded 5 to 30 s,
-  with jitter). It is a 503, not a 429, because the client did nothing wrong; 429 stays `RATE_LIMITED`.
-  During phase 2, `SESSION_LIMIT_EXCEEDED` keeps its 429 code for old clients and gains `Retry-After`.
-  When `w1` forwards to a worker that is still waking and the wait passes ~8 s, it answers `503
-  CAPACITY_WAKING` with `Retry-After: 3`.
-- **Waiting room in the client, with no server queue.** The SPA keeps the editor usable and shows
-  "The playground is full right now. Trying again in 12 s…" with a Cancel button. It retries after
-  `Retry-After` plus jitter, for up to ~3 minutes, then offers a Retry button. There is no position
-  number: a server-side queue needs shared state and keeps workers awake. Jitter and the 3 m idle
-  timeout give a fair-enough rotation at a workshop.
-- **Embed.** It reuses its cold-start state: "Waking up the Flink cluster…" for `CAPACITY_WAKING`, and
-  "Every seat is taken. Trying again in 12 s" for `CAPACITY_FULL`, inside the existing retry loop.
-  Still no session before Run.
-- **Cold-starting capacity.** With pre-wake, a new worker is usually awake before it is needed. If not,
-  the client sees `CAPACITY_WAKING` for about 4 s.
-- **Events.** Keep the idle timeout at 3 m or shorter (check the production override first). With replay (phase 1), losing an idle session
-  costs the user one replay, not their tables.
+`SessionManager.createSession()` checks `estimatedSize()` and inserts later, with no reservation. N
+concurrent creates can all see a free seat. Caffeine's `maximumSize(maxSessions + 1)` then evicts an
+already admitted session to make room, instead of refusing the newcomer. That is the 50-people-press-Run
+case, and spill-over placement depends on "full" being exact. Phase 2 therefore:
+
+- reserves a seat atomically before creating (a `Semaphore` with `maxSessions` permits, or a CAS on a
+  counter), and refuses when none is left;
+- releases the seat exactly once per session: in the removal listener for idle expiry, explicit delete
+  and close, and on a failed create;
+- drops Caffeine's size-based eviction, so the cache never evicts an admitted session for size.
+- Test: a create burst of 50 concurrent calls (started together on a latch) against `max-sessions=10`.
+  Exactly 10 succeed and 40 get `429 SESSION_LIMIT_EXCEEDED` with `Retry-After`; each accepted session
+  then runs `SELECT 1`; after deleting or expiring them (fake ticker), 10 new creates succeed. Run it at
+  unit level (`SessionManager`) and at REST level.
+
+### Error contract: compatible, no new status for "full"
+
+Old and new clients cannot be told apart (no version signal), so "full" keeps today's status and code
+and only gains information. The rejected alternative, switching "full" to `503 CAPACITY_FULL`, would make
+an old full SPA show "Failed to create session" and an old embed retry blindly for up to 115 s, with no
+way to tell which callers are old.
+
+| Situation | Status | `code` | `Retry-After` | Old SPA (today's `app.js`) | Old embed | New SPA and embed (phase 2) |
+|---|---|---|---|---|---|---|
+| Seat free | 201 | — | — | works | works | works |
+| No free seat (any phase) | **429** | `SESSION_LIMIT_EXCEEDED` (unchanged) | **new**: 5 to 30 s with jitter, at least 1 | unchanged: "Session limit reached — try later" | unchanged: stops | waiting room, retries after `Retry-After` |
+| Client over its rate limit | 429 | `RATE_LIMITED` (ADR 0010) | yes | error | stops | "Slow down", retries after `Retry-After` |
+| Phase 3 only: next worker still waking past ~8 s | 503 | `CAPACITY_WAKING` | 3 | "Failed to create session" | retries (existing 503 loop) | waking state, retries |
+
+- The body shape stays `{error, code}`. The client tells "full" from "slow down" by `code`, not by status.
+- `Retry-After` is readable cross-origin only with `quarkus.http.cors.exposed-headers=Retry-After`.
+  Phase 2 needs it already, for the Pages SPA reading `w1`.
+- `503 CAPACITY_WAKING` appears only in phase 3, which ships after the phase 2 clients. An old full SPA
+  cached across that deploy sees one "Failed to create session" and recovers on reload. That is the one
+  accepted regression.
+- Tests: a JVM test asserts the full answer is still 429 / `SESSION_LIMIT_EXCEEDED` with the ADR 0010 body
+  plus a bounded `Retry-After`. That is the contract old clients rely on. Playwright, with a stubbed API
+  (both pages, both hosts): new clients wait and then succeed. The old-client behaviour is pinned by the
+  same stub serving today's 429 without `Retry-After`; the new client must fall back to a default delay.
+
+### Waiting room
+
+- **No server queue.** A server-side queue needs shared state and keeps workers awake. There is no
+  position number. Jitter plus the 1 min production idle timeout give a fair-enough rotation at a
+  workshop.
+- **SPA.** The editor stays usable. A waiting state retries after `Retry-After` plus jitter, for up to
+  ~3 minutes, then offers a Retry button; Cancel stops it.
+- **Embed.** The same state inside the results area, in the existing retry loop. Still no session before
+  Run.
+- **Design first.** A UI specialist designs the waiting state for both pages before the frontend is
+  built: states (waking, full, rate-limited, gave up), copy, motion (reduced-motion safe),
+  accessibility (live region, focus), and text contrast ≥ 4.5:1 (`src/test/e2e/contrast.js`).
+- **Cold-starting capacity (phase 3).** With pre-wake, a new worker is usually awake before it is
+  needed. If not, the client sees `CAPACITY_WAKING` for about 4 s.
+- **Events.** Keep the idle timeout short (1 min in production today). With replay (phase 1), losing an
+  idle session costs the user one replay, not their tables.
 
 ## 5. Autoscaling and scale-to-zero on Railway (verified 2026-12-06)
 
@@ -331,13 +429,16 @@ worker services defined in IaC, which costs nothing while they sleep.
 
 ### Per hour, sustained load
 
+Every figure in this section, the TL;DR and section 8 is computed by one script from unrounded inputs
+and rounded only for display (the script in Appendix A). Railway columns are $/hour; `$/session-hour` divides the unrounded total.
+
 **Railway, option F**
 
 | Sessions | Workers | Memory GB | vCPU | Memory $ | CPU $ | $/hour | $/session-hour |
 |---|---|---|---|---|---|---|---|
-| 8 | 1 | 1.0 + 8 × 0.04 = 1.32 | 0.02 + 0.8 = 0.82 | 0.0183 | 0.0228 | **0.041** | 0.0051 |
-| 50 | 2 | 2.0 + 2.0 = 4.0 | 0.04 + 5.0 = 5.04 | 0.0554 | 0.1400 | **0.195** | 0.0039 |
-| 200 | 5 | 5.0 + 8.0 = 13.0 | 0.10 + 20.0 = 20.1 | 0.1802 | 0.5584 | **0.738** | 0.0037 |
+| 8 | 1 | 1.0 + 8 × 0.04 = 1.32 | 0.02 + 0.8 = 0.82 | 0.018295 | 0.022780 | **0.041** | 0.0051 |
+| 50 | 2 | 2.0 + 2.0 = 4.0 | 0.04 + 5.0 = 5.04 | 0.055440 | 0.140011 | **0.195** | 0.0039 |
+| 200 | 5 | 5.0 + 8.0 = 13.0 | 0.10 + 20.0 = 20.1 | 0.180180 | 0.558378 | **0.739** | 0.0037 |
 
 **Fly.io, one app, fly-replay**
 
@@ -345,7 +446,7 @@ worker services defined in IaC, which costs nothing while they sleep.
 |---|---|---|---|
 | 8 | 1 | 0.183 | 0.0229 |
 | 50 | 2 | 0.367 | 0.0073 |
-| 200 | 8 | 1.467 | 0.0073 |
+| 200 | 8 | 1.466 | 0.0073 |
 
 ### Per month
 
@@ -355,19 +456,19 @@ event-shaped, so the event rows follow.
 | Load | Railway, option F | Fly.io |
 |---|---|---|
 | Idle (today's traffic: 59 boots in 5.3 days ≈ 11 wakes/day × ~20 min ≈ 110 awake hours) | 110 h × (1.0 × 0.01386 + 0.02 × 0.02778) = **$1.59** usage, inside the plan credit; plus the plan fee ($5 Hobby / $20 Pro, each including the same amount of usage) | 110 h × $0.1833 = $20.16, plus stopped rootfs ~1.5 GB × 8 Machines × $0.15 = $1.80 → **$21.96** |
-| 8 sustained | 730 × $0.041 = **$30** | 730 × $0.183 = **$134** |
-| 50 sustained | 730 × $0.195 = **$142** | 730 × $0.367 = **$268** |
-| 200 sustained | 730 × $0.738 = **$539** | 730 × $1.467 = **$1,071** |
-| Event: four 2-hour workshops at 50 people | 8 h × $0.195 = $1.56 | 8 h × $0.367 = $2.94 |
-| Event: one 2-hour talk at 200 people | 2 h × $0.738 = $1.48 | 2 h × $1.467 = $2.93 |
+| 8 sustained | 730 × 0.041075 = **$30** | 730 × 0.1833 = **$134** |
+| 50 sustained | 730 × 0.195451 = **$143** | 730 × 0.3666 = **$268** |
+| 200 sustained | 730 × 0.738558 = **$539** | 730 × 1.4664 = **$1,070** |
+| Event: four 2-hour workshops at 50 people | 8 h × 0.195451 = $1.56 | 8 h × 0.3666 = $2.93 |
+| Event: one 2-hour talk at 200 people | 2 h × 0.738558 = $1.48 | 2 h × 1.4664 = $2.93 |
 
 A realistic month (idle plus a few events) stays inside Railway's included usage. On Railway the money
-that matters is the **awake idle hours**: 1 GB × 730 h = $10/month if a worker never sleeps. Anything
+that matters is the **awake idle hours**: 1 GB × 730 h = $10.12/month if a worker never sleeps. Anything
 that keeps a worker awake (open database connections, heartbeats, a warm standby) costs about that much
 per worker.
 
 Sensitivity: if streams average 0.2 vCPU instead of 0.1, the Railway loaded rows roughly double on CPU
-(50 sessions: $0.335/h). Fly needs twice the Machines, which also roughly doubles its cost. The ranking
+(50 sessions: $0.334/h). Fly needs twice the Machines, which also roughly doubles its cost. The ranking
 does not change.
 
 ## 8. Cold-start reduction
@@ -380,9 +481,9 @@ the old deployment serves until the new one is healthy.
 
 | Option | Gain | Cost | Verdict |
 |---|---|---|---|
-| Trained AOT cache (ADR 0002) | Already in place: start to first result 3.5 s → 2.4 s locally | ~200 MB more RSS while awake (≈ $0.003 per awake hour) | Keep |
-| **Pre-wake the next worker at 75%** (option F) | Removes the 4 s from the first spill | One extra ~10-minute wake per event: ≈ $0.003 | **Do it** (phase 3) |
-| Warm standby (`w1` never sleeps) | Removes the 4 s for the first visitor | ~$10.5/month (1 GB and 0.02 vCPU × 730 h) | No: 4 s is masked already. Turn it on by hand for an event day only. |
+| Trained AOT cache (ADR 0002) | Already in place: start to first result 3.5 s → 2.4 s locally | ~200 MB more RSS while awake ($0.0028 per awake hour) | Keep |
+| **Pre-wake the next worker at 75%** (option F) | Removes the 4 s from the first spill | One extra ~10-minute wake per event: ≈ $0.0024 | **Do it** (phase 3) |
+| Warm standby (`w1` never sleeps) | Removes the 4 s for the first visitor | $10.52/month (1 GB and 0.02 vCPU × 730 h) | No: 4 s is masked already. Turn it on by hand for an event day only. |
 | JEP 516, AOT object caching with any GC (JDK 26) | Lets the AOT cache hold heap objects in a GC-neutral form ([JEP 516](https://openjdk.org/jeps/516)); small gain on G1, which could already map them | A JDK 26 move (non-LTS) | Revisit with the next LTS |
 | CRaC (checkpoint after warm-up) | Could cut boot plus first query to well under a second | Needs a CRaC JDK, quiescing the MiniCluster's Netty/Pekko sockets, and checkpoint privileges that Railway containers likely lack (unverified); STARTUP.md already calls it experimental with Flink | No: ≤ 6 s total to win, high risk |
 | Smaller heap per worker | None for start time (no `-Xms`, G1 grows on demand) | — | No; size the heap for sessions |
@@ -390,60 +491,94 @@ the old deployment serves until the new one is healthy.
 
 ## 9. Recommendation and phased migration
 
-Stay on Railway. Scale up first, add the recovery layer, then scale out with addressable workers.
-Fly.io is the alternative if the operator prefers one hostname and native per-Machine routing and
-accepts roughly twice the cost. Each phase has its own bean under `yz6o`.
+The operator chose Railway on 2026-12-06 (ADR 0011). Scale up first, add the recovery layer and
+admission control, then scale out with addressable workers once the spike in bean `thh4` confirms
+option F. Fly.io stays the evaluated alternative. Each phase has its own bean under `yz6o`.
 
-### Phase 0: measure, fix what distorts numbers, scale up
+### Phase 0: measure, fix what distorts numbers, scale up (bean `tm93`, todo)
 
 - Fix bean `483m` (batch after streaming hangs) and land bean `zd23` (load test as a gate), with an
   added unbounded-stream profile and NMT/heap sampling.
 - Measure on a production-shaped container (8 vCPU / 8 GB, `-Xmx4g`, AOT cache): p95 batch, CPU per
-  running stream, RSS at 10 / 30 / 50 sessions. Record the results in DEPLOY.md.
-- Set `FLINK_MAX_SESSIONS` and `flink.cluster-network-memory` from the measurements. Raise
-  `limitOverride` in `.railway/railway.ts` and `-Xmx` in the Dockerfile and the AOT training together.
-- Add `Retry-After` to `SESSION_LIMIT_EXCEEDED`.
-- Test: `zd23`'s gate at the new cap, with 0 timeouts. Roll back: revert the IaC limits and the variable
-  (`railway config apply` of the previous file).
+  running stream, RSS and native memory at 10 / 30 / 50 sessions. Record the results in DEPLOY.md, with
+  managed memory in its budget, in MiB/GiB.
+- Set `FLINK_MAX_SESSIONS`, managed memory per slot (16 MiB unless NMT shows 32 MiB fits) and
+  `flink.cluster-network-memory` from the measurements.
+- **Forward order:** raise `limitOverride` in `.railway/railway.ts` (`railway config apply`) first, then
+  merge the image change (`-Xmx` in the Dockerfile ENTRYPOINT and the AOT training run, which must match),
+  then raise `FLINK_MAX_SESSIONS`.
+- Test: `zd23`'s gate at the new cap, with 0 timeouts; NMT peak under the container limit.
+- **Rollback, in this order** (the reverse; never shrink the container under a bigger heap):
+  1. Lower `FLINK_MAX_SESSIONS` back to 30 and restore managed and network memory settings. This
+     restarts the service, so do it in a quiet window. Sessions drop: until phase 1 ships, users reload.
+  2. Revert the image commit (the `-Xmx` in ENTRYPOINT and AOT training back to 2048m). Wait for the
+     deploy to be healthy, and check the startup log shows the old heap.
+  3. Only then apply the previous `.railway/railway.ts` limits (4 vCPU / 4,000,000,000 B) with
+     `railway config apply`.
 
-### Phase 1: rebuildable sessions (client replay)
+### Phase 1: rebuildable sessions (client replay) (bean `grrj`, draft)
 
 - The client keeps a per-session journal of statements that changed the catalog and succeeded (CREATE,
   DROP, ALTER, USE, SET, RESET; temporary views and functions), with their mode. It is capped (e.g. 200
   statements / 256 KB). INSERTs and queries are not journaled.
 - On `SESSION_NOT_FOUND` (or a 502/503 or network failure from a session's worker, after one retry), the
   client creates a new session, replays the journal in order, stopping at the first failure and showing
-  it, then retries the original call once. Status line: "Session restored (12 statements)". The embed
-  replaces its "Press Run to start a new one" with the same automatic path, still with no session before
-  Run.
+  it, then retries the original call once. If the new create gets `429 SESSION_LIMIT_EXCEEDED`, the
+  journal is kept and the waiting state (phase 2) takes over. Status line: "Session restored (12
+  statements)". The embed replaces its "Press Run to start a new one" with the same automatic path,
+  still with no session before Run.
 - Test: a Playwright test with a stubbed API that answers `SESSION_NOT_FOUND` mid-run and checks the
   replay order and the retried call. A smoke test that deletes the session server-side between two runs
   of a preset. Roll back: a flag in `app.js` (`window.SESSION_REPLAY=false`), or revert.
 
-### Phase 2: admission control and waiting room
+### Phase 2: admission control and waiting room (bean `57aq`, todo)
 
-- Server: `503 CAPACITY_FULL` and `CAPACITY_WAKING` with `Retry-After` (ADR update to the error
-  contract). Client: a waiting state with auto-retry in the SPA and the embed.
-- Test: a JVM test with `max-sessions=1` (the second create gets 503 and `Retry-After`); Playwright for
-  both pages; `contrast.js` for the new state. Roll back: revert. Old clients still see a 429-family
-  error.
+- Atomic seat reservation and release, with the concurrent create-burst test (section 4).
+- The section 4 status/code matrix: "full" stays `429 SESSION_LIMIT_EXCEEDED` and gains `Retry-After`;
+  `RATE_LIMITED` unchanged; `CAPACITY_WAKING` reserved for phase 3. Update ADR 0010's error contract note.
+- `quarkus.http.cors.exposed-headers=Retry-After`.
+- UX design step: a UI specialist designs the waiting state for the SPA and the embed (states, copy,
+  motion, accessibility, contrast ≥ 4.5:1) before the frontend is built. Then the frontend.
+- Tests: the burst test; a JVM contract test of the 429 body and header; Playwright for both pages on
+  both hosts (backend-served, and Pages with `API_BASE` cross-origin) reading `Retry-After`, waiting,
+  then succeeding; a stub without `Retry-After` (today's server) falls back to a default delay;
+  `contrast.js` for the new state.
+- Roll back: revert. Old clients see exactly today's 429 behaviour, plus an unused header.
 
-### Phase 3: addressable workers (option F)
+### Phase 3: addressable workers (option F) (bean `thh4`, draft, gated by its spike)
 
-- IaC: services `w2` … `wN` in `.railway/railway.ts` (same source, Dockerfile, health check; one replica;
-  app sleep on; no pre-deploy Flyway), domains `wN.sql.selectstar.stream` or Railway domains. Variables:
-  the worker list and the internal token on `w1`; a worker index on each.
-- App: session id prefix; `w1` spill and forward with a timeout; pre-wake at 75%; `/internal/sessions`
-  guarded by token and private host; forwarded client IP; `apiBase` in `SessionResponse`. Frontend:
-  per-session `api()` base with an origin allowlist; CSP `connect-src` in `application.properties` and
-  `build-static-site.js`.
-- Test (yz6o acceptance): an **end-to-end test with two workers serving sessions**. Locally: two app
-  processes (ports 9090 and 9091) with `w1` configured to spill to `w2` at `max-sessions=1`. The test
-  creates two sessions, checks that the second carries `apiBase` for `w2`, runs a batch and a streaming
-  preset on each, kills `w2`, and checks that the client rebuilds through `w1`. Then on Railway: a
-  staging environment with two services, and the same script via `load-test.mjs` with `apiBase`
-  support. Roll back: remove `w2…wN` from the worker list variable (instant; no new sessions are placed
-  there), then remove the services from IaC.
+- Spike first: two Railway services in a staging environment. Does `w2.railway.internal` resolve and
+  wake a sleeping `w2`, how long does the forward wait, and how does a CORS preflight fail against a
+  waking worker (a 502 without CORS headers)?
+- IaC: services `w2` … `wN` plus one spare in `.railway/railway.ts` (same source, Dockerfile, health
+  check; one replica; app sleep on; no pre-deploy Flyway), domains `wN.sql.selectstar.stream` or Railway
+  domains. Variables per worker: role `worker`, index, internal token, and the no-database set (section
+  2). On `w1`: role `front`, the worker list, the token.
+- App: session id prefix; `w1` spill and forward with a timeout; pre-wake at 75%; worker role (public
+  create refused on workers, `/api/fiddles` refused on workers); `/internal/sessions` guarded by token
+  and private host; forwarded client IP; `apiBase` in `SessionResponse`. Frontend:
+  `sessionApiBase = apiBase || controlApiBase` with an origin allowlist; CSP `connect-src` in
+  `application.properties` and `build-static-site.js`.
+- Tests:
+  - Role boundary (section 2): public create on a worker gives 403; spoofed internal calls give 403; a
+    spoofed client header on a public path is ignored.
+  - No database on a worker (section 2): boot with the placeholder URL, run presets, no connection
+    attempts.
+  - **Two-worker end to end (yz6o acceptance).** Locally: two app processes (9090 `front`, 9091
+    `worker`), each at `max-sessions=1`, `w1` spilling to `w2`. Create two sessions. The second carries
+    `apiBase` for `w2`. Run a batch and a streaming preset on each, then kill `w2`. The client's rebuild
+    through `w1` gets `429 SESSION_LIMIT_EXCEEDED` with `Retry-After` (no free seat), and the test checks
+    that the waiting state shows and the journal is kept. Then the test releases a seat explicitly
+    (`DELETE` of `w1`'s session) or restarts `w2`, and checks that the next retry succeeds, the journal
+    replays and the original query returns rows. A second run adds a spare `w3` and checks that the
+    rebuild lands there at once.
+  - Real browsers (Chromium and WebKit), for the SPA and the embed, each served by `w1` and by the Pages
+    build: preflight to `w2`, JSON execute, incremental NDJSON rows from `w2`, a readable `Retry-After`
+    from `w1` and `w2`, and a bounded retry after a CORS-less 502 from a waking worker.
+  - On Railway: the staging environment from the spike, running the same script via `load-test.mjs`
+    with `apiBase` support.
+- Roll back: remove `w2…wN` from the worker list variable (instant; no new sessions are placed there),
+  then remove the services from IaC.
 
 ### Later options (not a phase yet)
 
@@ -455,14 +590,127 @@ accepts roughly twice the cost. Each phase has its own bean under `yz6o`.
 
 - CPU per running stream, heap per real session, and native memory under load: estimates until phase 0.
 - Whether Railway sleeps replicas of one service independently (matters only for option E).
-- Whether `fly-replay instance=` starts a stopped Machine (matters only if moving to Fly).
+- Whether `fly-replay instance=` starts a stopped Machine (matters only for the Fly alternative).
 - The idle billing of a sleeping Railway service: the metric reads as stale while asleep; check the
   invoice.
 - Option F's own mechanism is read from docs, not tried: whether `w2.railway.internal` resolves and
-  wakes a sleeping service, and how long the forward waits. The first task of phase 3 is a two-service
-  spike.
+  wakes a sleeping service, and how long the forward waits. Phase 3 starts with a two-service spike.
 - How a browser preflight (CORS `OPTIONS`) to a waking worker behaves when the edge answers 502 without
   CORS headers. The client must treat that as "waking" and retry, as the embed already does.
-- The production value of `FLINK_SESSION_IDLE_TIMEOUT`, and `FLINK_MAX_SESSIONS` beyond the inference
-  from 60 slots.
+- `FLINK_MAX_SESSIONS` = 30 is inferred from 60 slots, not read.
 - The Railway plan (Hobby or Pro).
+
+## Appendix A: calculation script
+
+Run with `python3 -I calc.py`. Every cost and memory figure in this document is its output, rounded for
+display only.
+
+```python
+#!/usr/bin/env python3
+"""Recompute every cost and memory row of docs/design/horizontal-scale.md from one basis.
+
+Unrounded inputs; rounding happens only in the printed display.
+"""
+
+MIB = 1_048_576
+GIB = 1_073_741_824
+GB = 1_000_000_000
+
+# Railway per-minute list prices (docs.railway.com/pricing/plans, read 2026-12-06)
+RW_GB_MIN = 0.000231
+RW_CPU_MIN = 0.000463
+RW_GB_H = RW_GB_MIN * 60
+RW_CPU_H = RW_CPU_MIN * 60
+# Fly performance-4x 8 GB, Ashburn, per hour (fly.io/pricing)
+FLY_H = 0.1833
+FLY_ROOTFS_GB_MONTH = 0.15
+HOURS_MONTH = 730
+
+# Model assumptions (estimates)
+BASE_GB, BASE_CPU = 1.0, 0.02
+SESS_GB, SESS_CPU = 0.04, 0.1
+CAP_RAILWAY, CAP_FLY = 40, 25
+
+
+def ceil_div(a, b):
+    return -(-a // b)
+
+
+def railway(n):
+    w = ceil_div(n, CAP_RAILWAY)
+    mem = w * BASE_GB + n * SESS_GB
+    cpu = w * BASE_CPU + n * SESS_CPU
+    return w, mem, cpu, mem * RW_GB_H, cpu * RW_CPU_H, mem * RW_GB_H + cpu * RW_CPU_H
+
+
+def fly(n):
+    m = ceil_div(n, CAP_FLY)
+    return m, m * FLY_H
+
+
+def main():
+    print(f"Railway rates: {RW_GB_H:.5f} $/GB-h, {RW_CPU_H:.5f} $/vCPU-h")
+    print("\nRailway per hour")
+    hourly = {}
+    for n in (8, 50, 200):
+        w, mem, cpu, mc, cc, tot = railway(n)
+        hourly[n] = tot
+        print(f"  {n:>3}: workers={w} mem={mem:.2f}GB cpu={cpu:.2f} mem$={mc:.6f} cpu$={cc:.6f} "
+              f"total={tot:.6f} (${tot:.3f}) per-session-h={tot / n:.6f} (${tot / n:.4f})")
+    print("\nFly per hour")
+    fhourly = {}
+    for n in (8, 50, 200):
+        m, tot = fly(n)
+        fhourly[n] = tot
+        print(f"  {n:>3}: machines={m} total={tot:.6f} (${tot:.3f}) per-session-h={tot / n:.6f} (${tot / n:.4f})")
+
+    print("\nMonthly")
+    awake_h = 110
+    idle_rw = awake_h * (BASE_GB * RW_GB_H + BASE_CPU * RW_CPU_H)
+    rootfs = 1.5 * 8 * FLY_ROOTFS_GB_MONTH
+    idle_fly = awake_h * FLY_H + rootfs
+    print(f"  idle: railway={idle_rw:.4f} (${idle_rw:.2f}) fly={idle_fly:.4f} (${idle_fly:.2f}) "
+          f"[rootfs {rootfs:.2f}, per hour {rootfs / HOURS_MONTH:.5f}]")
+    for n in (8, 50, 200):
+        print(f"  {n:>3} sustained: railway={hourly[n] * HOURS_MONTH:.4f} (${hourly[n] * HOURS_MONTH:,.0f}) "
+              f"fly={fhourly[n] * HOURS_MONTH:.4f} (${fhourly[n] * HOURS_MONTH:,.0f})")
+    print(f"  4x2h at 50: railway={8 * hourly[50]:.4f} (${8 * hourly[50]:.2f}) fly={8 * fhourly[50]:.4f} (${8 * fhourly[50]:.2f})")
+    print(f"  1x2h at 200: railway={2 * hourly[200]:.4f} (${2 * hourly[200]:.2f}) fly={2 * fhourly[200]:.4f} (${2 * fhourly[200]:.2f})")
+    print(f"  1x2h at 50 (workshop): railway={2 * hourly[50]:.4f} (${2 * hourly[50]:.2f})")
+    standby = HOURS_MONTH * (BASE_GB * RW_GB_H + BASE_CPU * RW_CPU_H)
+    print(f"  warm standby w1 all month: {standby:.4f} (${standby:.2f})")
+    print(f"  1 GB awake all month: {HOURS_MONTH * RW_GB_H:.4f}")
+    _, mem, cpu, _, _, _ = railway(50)
+    s2 = mem * RW_GB_H + (2 * BASE_CPU + 50 * 0.2) * RW_CPU_H
+    print(f"  sensitivity 50 sessions at 0.2 vCPU: {s2:.6f} (${s2:.3f})")
+    aot = 0.2 * RW_GB_H
+    print(f"  AOT cache 0.2 GB per awake hour: {aot:.6f} (${aot:.4f})")
+
+    print("\nMemory budgets (decimal GB; Flink m = MiB, JVM g = GiB)")
+    def budget(label, heap, meta, aot_gb, managed_slots, managed_per_slot_mib, network_mib, os_gb, limit_gb):
+        parts = {
+            "heap": heap / GB,
+            "metaspace": meta / GB,
+            "aot": aot_gb,
+            "managed": managed_slots * managed_per_slot_mib * MIB / GB,
+            "network": network_mib * MIB / GB,
+            "threads/os": os_gb,
+        }
+        tot = sum(parts.values())
+        detail = " + ".join(f"{k} {v:.3f}" for k, v in parts.items())
+        print(f"  {label}: {detail} = {tot:.3f} GB vs limit {limit_gb:.3f} GB ({'OVER' if tot > limit_gb else 'fits'})")
+    print(f"  managed ceiling at 60 slots x 32 MiB: {60 * 32 * MIB / GB:.4f} GB")
+    print(f"  managed ceiling at 100 slots x 32 MiB: {100 * 32 * MIB / GB:.4f} GB")
+    budget("today, 30 batch jobs", 2048 * MIB, 384 * MIB, 0.2, 30, 32, 64, 0.2, 4.0)
+    budget("8 GB, 50 batch jobs", 4 * GIB, 384 * MIB, 0.2, 50, 32, 128, 0.3, 8.0)
+    budget("8 GB, all 100 slots", 4 * GIB, 384 * MIB, 0.2, 100, 32, 128, 0.3, 8.0)
+    budget("8 GB, all 100 slots at 16 MiB", 4 * GIB, 384 * MIB, 0.2, 100, 16, 128, 0.3, 8.0)
+    print(f"  network 64 MiB / 32 KiB segments = {64 * MIB // (32 * 1024)} segments")
+
+    print("\nEmbed wake retry bound (app.js): 8 attempts x 10 s + 7 pauses x 5 s =",
+          8 * 10 + 7 * 5, "s worst; fast failures: 7 x 5 =", 7 * 5, "s plus request time")
+
+
+if __name__ == "__main__":
+    main()
+```

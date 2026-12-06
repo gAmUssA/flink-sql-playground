@@ -1,8 +1,10 @@
-# 0011. Scale out with addressable worker services and client session replay
+# 0011. Scale on Railway: scale up, rebuildable sessions, admission control, then addressable workers
 
 ## Status
 
-proposed
+accepted (2026-12-06, operator decision) for staying on Railway and for phases 0 to 2. Phase 3
+(addressable workers) is the planned direction, not yet accepted: it is gated by the spike in bean
+`flink-sql-playground-thh4`.
 
 ## Date
 
@@ -10,52 +12,34 @@ proposed
 
 ## Context
 
-The playground runs as one Railway service: one replica, 4 vCPU / 4 GB, app sleep on. Production
-already allows about 30 sessions (the MiniCluster starts with 60 slots), wakes from sleep in about
-3.7 s, and has peaked at 4 concurrent sessions. The target is 50 sessions comfortably and a path to 200,
-at close to zero cost while idle.
-
-A session is live JVM state: two `TableEnvironment`s, a planner thread and slots on the per-JVM
-MiniCluster (ADR 0001). It cannot be stored in Redis or Postgres. Railway balances replicas randomly
-and has no sticky sessions, so a second replica behind the same domain misses most calls for an
-existing session. Railway has no horizontal autoscaling, but it does sleep idle services, and a request
-over the private network wakes one.
-
-Options weighed in [the design](../design/horizontal-scale.md): scale up only; sticky routing (not
-offered); the replica id in the session plus edge routing (Railway edge rules cannot pick a replica);
-replay-only rebuildable sessions (with random balancing, a miss on most calls); a router service over
-the private DNS of replicas; N addressable worker services; a stateless API tier with workers; and
-moving to Fly.io (`fly-replay` to a Machine) or Cloud Run (best-effort cookie affinity).
+One Railway service: one replica, 4 vCPU / 4 GB, app sleep on. From production logs: about 30 sessions
+allowed (inferred from 60 MiniCluster slots), a 1 min idle timeout, wake from sleep in about 3.7 s, and
+at most 4 concurrent sessions in the sampled logs. The target is 50 sessions comfortably, a path to 200,
+and near-zero idle cost. A session is live JVM state (ADR 0001) and cannot be serialised. Railway
+balances replicas randomly, without sticky sessions or horizontal autoscaling.
+[The design](../design/horizontal-scale.md) compares the placement options and Fly.io and Cloud Run.
 
 ## Decision
 
-Recommended, pending the operator's choice:
-
-1. **Phase 0:** fix bean `483m`, make the load test a gate (bean `zd23`), measure, then scale the
-   single service up to 8 vCPU / 8 GB. Railway bills usage, not limits.
-2. **Phase 1:** the client journals the DDL it ran and replays it on `SESSION_NOT_FOUND`. This is the
-   recovery layer under any placement.
-3. **Phase 2:** at capacity the server answers `503 CAPACITY_FULL` / `CAPACITY_WAKING` with
-   `Retry-After`, and the SPA and the embed wait and retry.
-4. **Phase 3:** run workers `w1…wN` as separate one-replica Railway services, each with its own domain
-   and app sleep. `w1` places sessions: itself first, then forward over the private network. The create
-   response carries `apiBase`, and the client talks to that worker directly. Idle workers sleep on their
-   own. No shared session store, registry or new vendor.
-
-Stay on Railway. Fly.io is the documented alternative: native per-Machine routing behind one hostname,
-at about twice the cost under load and more at idle.
+- Stay on Railway. Fly.io (`fly-replay` to a Machine) is the evaluated alternative: about twice the cost
+  under load.
+- Phase 0: fix bean `483m`, gate the load test, measure, then scale the one service up (8 vCPU / 8 GB).
+- Phase 1: the client journals its DDL and replays it into a new session on `SESSION_NOT_FOUND`.
+- Phase 2: the session cap becomes atomic. "Full" stays `429 SESSION_LIMIT_EXCEEDED` and gains an
+  exposed `Retry-After`. The SPA and the embed wait and retry.
+- Phase 3 (planned): single-replica worker services `w1…wN`, each with its own domain and app sleep.
+  `w1` is the only public create path and places sessions; workers create only on an authenticated
+  internal call and have no database. The client calls `apiBase || controlApiBase`.
 
 ## Consequences
 
-- Easier: capacity grows by adding a worker service to IaC, at no cost while it sleeps. Deploys, sleep
-  and idle expiry stop losing a user's tables once replay lands. Rate limits stay in memory: every
-  session create enters through `w1`.
-- Harder: worker origins must be allowed in `connect-src` (backend CSP and the Pages build, both pages).
-  `/internal/sessions` must be guarded (token and private host). Every merge restarts all workers, and
-  their sessions rebuild once.
-- Later work must honour: the session id names its worker, and a worker serves only its own sessions.
-  Framing stays limited to `/embed.html` (ADR 0008), and the embed still opens no session before Run.
-  Only `w1` connects to Supabase and runs Flyway. Nothing may keep a worker awake while it has no
-  sessions (no heartbeats, no idle database connections).
-- Capacity figures per worker are estimates until phase 0 measures them; the cost table depends on
-  them.
+- Capacity grows by adding a worker service, at no cost while it sleeps. Replay ends the lost-tables
+  problem on deploys, sleep and idle expiry.
+- The "full" error keeps its status and code, so old clients behave as today.
+- With phase 3, every worker restarts on merge. Its CSP and CORS must allow and expose for the worker
+  origins.
+- Later work must honour: a worker serves only its own sessions and never creates on a public call.
+  Framing stays limited to `/embed.html`, and the embed opens no session before Run. The idle timeout
+  stays below Railway's ~5 min sleep threshold. Nothing keeps an idle worker awake.
+- Memory budgets count Flink managed memory (MiB per slot, outside the heap). Capacity figures stay
+  estimates until phase 0 measures them.
