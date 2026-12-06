@@ -1,11 +1,11 @@
 ---
 # flink-sql-playground-57aq
 title: 'Scale-out phase 2: atomic session cap, Retry-After and a waiting room'
-status: in-progress
+status: completed
 type: task
 priority: normal
 created_at: 2026-12-06T06:42:19Z
-updated_at: 2026-12-06T07:55:15Z
+updated_at: 2026-12-06T08:16:44Z
 parent: flink-sql-playground-yz6o
 ---
 
@@ -17,8 +17,8 @@ Phase 2 of docs/design/horizontal-scale.md, section 4 (ADR 0011, accepted). Star
 - [x] CORS: quarkus.http.cors.exposed-headers=Retry-After (Pages SPA reading w1's delay; Retry-After is not CORS-safelisted)
 - [x] Inert client side of remote placement (design section 2): sessionApiBase = apiBase || controlApiBase (window.API_BASE, never location.origin) for every session call; worker origin allowlist ^https://w[0-9]+\.sql\.selectstar\.stream$ (anything else fails the create); CSP connect-src https://*.sql.selectstar.stream in application.properties and scripts/build-static-site.js, index and embed; every create sends POST /api/sessions?placement=remote. A phase 2 server ignores the parameter and never sends apiBase
 - [x] UX design step, before any frontend code: a UI specialist designs the waiting state for the SPA and the embed: states (waking, full, rate-limited, gave up), copy, motion (reduced-motion safe), accessibility (live region, focus), text contrast >= 4.5:1
-- [ ] Frontend: SPA waiting state with auto-retry after Retry-After plus jitter for up to ~3 min, editor stays usable, Cancel and Retry; embed: same state inside its retry loop, still no session before Run; default delay when Retry-After is missing
-- [ ] Tests: JVM contract test of the 429 body and bounded Retry-After; Playwright for both pages on both hosts (backend-served, and Pages with API_BASE cross-origin) reading Retry-After, waiting, then succeeding; a stub without Retry-After (today's server) uses the default delay (new client against old server); every create carries placement=remote; a stubbed allowlisted apiBase routes later session calls there, a non-allowlisted one fails the create, none uses controlApiBase on both hosts; contrast.js on the new state
+- [x] Frontend: SPA waiting state with auto-retry after Retry-After plus jitter for up to ~3 min, editor stays usable, Cancel and Retry; embed: same state inside its retry loop, still no session before Run; default delay when Retry-After is missing
+- [x] Tests: JVM contract test of the 429 body and bounded Retry-After; Playwright for both pages on both hosts (backend-served, and Pages with API_BASE cross-origin) reading Retry-After, waiting, then succeeding; a stub without Retry-After (today's server) uses the default delay (new client against old server); every create carries placement=remote; a stubbed allowlisted apiBase routes later session calls there, a non-allowlisted one fails the create, none uses controlApiBase on both hosts; contrast.js on the new state
 
 ## Status/code matrix
 | Situation | Status | code | Retry-After | Old SPA | Old embed | New SPA and embed |
@@ -35,3 +35,12 @@ Old = a page loaded before phase 2 (never sends placement=remote); new = phase 2
 - The burst test never admits more than the cap, and every admitted session is usable.
 - At capacity both pages wait and recover by themselves, on both hosts.
 - Rollback: revert; old clients see today's 429 behaviour plus an unused header.
+
+## Summary of Changes
+
+- Atomic admission: `SessionManager` takes a seat from a `Semaphore(max-sessions)` before creating, refuses with 429 when none is left, and releases it exactly once (removal listener on expiry, delete or shutdown; at once on a failed create). `cleanUp()` runs first; Caffeine has no size bound any more.
+- Burst tests: `SessionAdmissionTest` (fast, 20 rounds of 50 vs 10), `SessionAdmissionSmokeTest` (SELECT 1 in every admitted session on the shared MiniCluster) and `SessionAdmissionResourceTest` (REST, SELECT 1 over HTTP). They fail on the old manager (11 or 12 admitted) and pass now.
+- Error contract: 429 `SESSION_LIMIT_EXCEEDED` keeps its body and gains `Retry-After` (uniform 5-30 s, at least 1); `quarkus.http.cors.exposed-headers=Retry-After`; ADR 0010 carries a dated note.
+- Inert remote placement: every create is `POST /api/sessions?placement=remote` (accepted and ignored by the server); session calls go to `sessionApiBase = apiBase || controlApiBase`; `apiBase` only from `^https://w[0-9]+\.sql\.selectstar\.stream$`; CSP `connect-src 'self' https://*.sql.selectstar.stream` in `application.properties` and the Pages build, both pages.
+- Waiting room (docs/design/admission-ux.md): `js/admission.js` holds the decisions (event by body code, Retry-After clamp and jitter, 180 s budget, 90 s waking-only budget); `js/app.js` runs one wait for the SPA and the embed, with Waking, Full, Rate limited, Gave up and Seat found cards, Run as Cancel, Stop trying and Try again, one announcement per state. The embed still opens no session before Run. CSS from the prototype is in `css/style.css`.
+- Tests: `admission.test.js` (node), `admission.spec.js` (Playwright, both pages on the backend-served host and the Pages build with a cross-origin API_BASE, Chromium and WebKit).

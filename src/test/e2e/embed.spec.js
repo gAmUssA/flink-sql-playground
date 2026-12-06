@@ -60,8 +60,11 @@ function apiCalls(page) {
   return calls;
 }
 
-async function open(page, frames, { wakePause = 50 } = {}) {
-  await page.addInitScript((ms) => { window.EMBED_WAKE_PAUSE_MS = ms; }, wakePause);
+async function open(page, frames, { wakePause = 50, wakeBudget } = {}) {
+  await page.addInitScript(([ms, budget]) => {
+    window.EMBED_WAKE_PAUSE_MS = ms;
+    if (budget) window.ADMISSION_WAKE_BUDGET_MS = budget; // how long a backend may stay asleep (90 s by default)
+  }, [wakePause, wakeBudget]);
   await stubApi(page);
   const calls = apiCalls(page);
   await hostPage(page, frames);
@@ -203,14 +206,18 @@ test('cold start: a sleeping backend answers 503, the embed says so and keeps tr
 
 test('a backend that never wakes gives up with a message, and Run tries again', async ({ page, isMobile }) => {
   test.skip(isMobile);
-  await open(page, [{ src: embedSrc(), width: 600, height: 500 }]);
+  await open(page, [{ src: embedSrc(), width: 600, height: 500 }], { wakeBudget: 1500 });
   let attempts = 0;
   await page.route(isCreate, (route) => { attempts++; return route.fulfill({ status: 502, body: 'bad gateway' }); });
   const f = await ready(page);
   await f.locator('#run-query-btn').click();
   await expect(f.locator('#status-text')).toHaveText('The Flink cluster did not wake up. Press Run to try again.', { timeout: 15000 });
-  expect(attempts).toBe(8);
+  expect(attempts).toBeGreaterThan(2); // retried every 50 ms until the 1.5 s budget ran out
   await expect(f.locator('#run-query-btn')).toBeEnabled();
+  await expect(f.locator('#run-query-btn .run-label')).toHaveText('Run Query');
+  const tried = attempts;
+  await f.locator('#run-query-btn').click();
+  await expect.poll(() => attempts).toBeGreaterThan(tried);
 });
 
 test('a session that expired is replaced on the next Run', async ({ page, isMobile }) => {

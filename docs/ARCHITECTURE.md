@@ -78,10 +78,15 @@ Sessions are stored in a **Caffeine cache**:
 
 | Setting      | Value                                                |
 |--------------|------------------------------------------------------|
-| Max sessions | 8 (configurable via `flink.max-sessions`)            |
+| Max sessions | 8 (configurable via `flink.max-sessions`), one seat each in a semaphore |
 | Idle timeout | 3 minutes (configurable via `flink.session-idle-timeout`) |
-| Eviction     | LRU after max, expire-after-access for idle          |
-| Cleanup      | Synchronous removal listener calls `session.close()` |
+| Eviction     | Expire-after-access for idle only; no size bound, so an admitted session is never evicted |
+| Cleanup      | Synchronous removal listener calls `session.close()` and gives the seat back |
+
+Admission is atomic: a create takes a seat before the session exists, and a create with no seat left
+gets HTTP 429 `SESSION_LIMIT_EXCEEDED` with `Retry-After` (5 to 30 s). The SPA and the embed then wait
+for a seat by themselves (`js/admission.js`, docs/design/admission-ux.md). Every create sends
+`?placement=remote`, which the server ignores until session workers exist (ADR 0011).
 
 The dedicated planner thread per session exists because Calcite's metadata handler uses thread-local state. Running `executeSql()` from different threads causes `NullPointerException`.
 

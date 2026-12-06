@@ -370,6 +370,45 @@ svg { display: block; }
 /* In a short results pane the icon would push Flink's message below the fold. */
 @media (max-height: 860px) { .rv-nf .rv-empty-ic { display: none; } .rv-nf { padding-block: 14px; } }
 
+/* ---- Waiting for a seat (docs/design/admission-ux.md) ----
+   The waiting states share the empty-state card (.rv-empty). Colours are existing tokens only:
+   --op-uu (amber) means "waiting", --op-i (green) "seat found"; text stays --text / --text-2 / --text-3. */
+.st-waiting .tb-status-dot { background: var(--op-uu); animation: pulse 1.6s ease-in-out infinite; }
+.st-stopped .tb-status-dot { background: var(--text-3); }
+.sb-state.st-waiting i { background: var(--op-uu); }
+/* Grows past the pane (min-height, like .rv-nf) so a short pane scrolls instead of clipping the top. */
+.adm { height: auto; min-height: 100%; text-align: center; }
+.adm .rv-empty-label { color: var(--text); }
+.adm .rv-empty-hint { color: var(--text-2); max-width: 400px; }
+.adm.is-wait .rv-empty-ic { color: var(--op-uu); border-color: color-mix(in oklab, var(--op-uu) 40%, var(--border)); animation: adm-breathe 2.4s ease-in-out infinite; }
+.adm.is-wake .rv-empty-ic { animation: adm-breathe 2.4s ease-in-out infinite; }
+.adm.is-done .rv-empty-ic { color: var(--op-i); border-color: color-mix(in oklab, var(--op-i) 40%, var(--border)); animation: adm-pop .22s cubic-bezier(.2,.8,.2,1) both; }
+.adm.is-stop .rv-empty-ic { color: var(--text-2); }
+@keyframes adm-breathe { 0%,100% { border-color: color-mix(in oklab, currentColor 40%, var(--border)); } 50% { border-color: var(--border); } }
+@keyframes adm-pop { from { transform: scale(.9); opacity: .4; } to { transform: none; opacity: 1; } }
+/* The ticking part: aria-hidden, solid background so the measured contrast is the real one. */
+.adm-next { display: inline-flex; flex-direction: column; align-items: center; gap: 6px; margin-top: 4px; }
+.adm-next-txt { font-family: var(--mono); font-size: 12px; color: var(--text-2); padding: 3px 10px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border-2); font-variant-numeric: tabular-nums; }
+.adm-next-txt b { color: var(--text); font-weight: 600; }
+.adm-bar { width: 120px; height: 3px; border-radius: 3px; background: var(--border-2); overflow: hidden; }
+.adm-bar i { display: block; height: 100%; background: var(--op-uu); transform-origin: left; animation: adm-drain var(--adm-dur, 12s) linear both; }
+@keyframes adm-drain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+.adm-meta { font-family: var(--mono); font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.adm .wt-actions .btn { min-height: 36px; }
+/* Run while a Run waits for a seat: the button cancels, like Run turns into Stop while running.
+   Solid surface, no gradient: calm, and measurable. */
+.btn.run.is-waiting { color: var(--text); background: var(--surface-2); border-color: var(--border-strong); box-shadow: none; }
+.btn.run.is-waiting:hover { background: var(--surface-3); filter: none; }
+/* Embed: a smaller icon tile; in a short results pane the icon and the meta line go first. */
+.embed-app .adm .rv-empty-ic { width: 40px; height: 40px; margin-bottom: 0; }
+.results-body { container-type: size; }
+@container (max-height: 210px) { .adm .rv-empty-ic, .adm .adm-meta { display: none; } .adm { gap: 6px; padding-block: 10px; } }
+@media (prefers-reduced-motion: reduce) {
+  .st-waiting .tb-status-dot, .st-compiling .tb-status-dot, .adm .rv-empty-ic { animation: none; }
+  .adm-bar { display: none; } /* the text countdown stays; it changes text, it does not move */
+}
+@media (pointer: coarse) { .adm .wt-actions .btn { min-height: 44px; } }
+
 /* ---- Table view ---- */
 .rv-table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 13px; }
 .rv-table thead th {
