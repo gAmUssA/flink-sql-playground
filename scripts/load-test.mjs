@@ -35,7 +35,8 @@ export const MAX_HOLD_SECONDS = 90;
 // Idle CPU is measured this long before the streams start, to subtract from the held CPU.
 const IDLE_SAMPLE_MS = 5000;
 const RSS_SAMPLE_EVERY_MS = 1000;
-// How long the held streams may take to start before the hold is called off as a failure.
+// How long the held streams may take to start (setup answered, first frame read) before the hold
+// is called off as a failure. LOAD_TEST_HOLD_START_MS overrides it, for the CLI tests.
 const HOLD_START_BOUND_MS = 60000;
 
 const DDL = "CREATE TEMPORARY TABLE o (c STRING, amount DOUBLE) WITH ('connector'='faker','number-of-rows'='200',"
@@ -143,7 +144,7 @@ function coresBetween(a, b) {
   return Number(((b.cpuSeconds - a.cpuSeconds) / ((b.at - a.at) / 1000)).toFixed(2));
 }
 
-async function main(args) {
+async function main(args, startBoundMs = HOLD_START_BOUND_MS) {
   const { base, users, rounds, holdSeconds, pid } = args;
   const latencies = { create: [], ddl: [], batch: [], stream: [], delete: [] };
   const errors = {};
@@ -193,14 +194,16 @@ async function main(args) {
   }
 
   /**
-   * Opens the unbounded stream and reads it until {@code stop} aborts it. Resolves {@code started}
-   * at the schema frame; records an error if the stream fails or ends before it is cancelled.
+   * Creates the unbounded table, opens the stream and reads it until {@code stop} aborts it. Every
+   * request carries {@code stop}, so aborting it also ends a setup the server never answers.
+   * Resolves {@code started} at the schema frame; records an error if the stream fails or ends
+   * before it is cancelled.
    */
   async function holdStream(session, started, stop) {
     let rows = 0;
     let begun = false;
     try {
-      await post(`/api/sessions/${session}/execute`, { sql: HOLD_DDL, mode: 'STREAMING' });
+      await (await post(`/api/sessions/${session}/execute`, { sql: HOLD_DDL, mode: 'STREAMING' }, stop)).text();
       const response = await post(`/api/sessions/${session}/execute/stream`, { sql: HOLD_STREAM, mode: 'STREAMING' }, stop);
       const decoder = new TextDecoder();
       let buffered = '';
@@ -256,19 +259,24 @@ async function main(args) {
     const stop = new AbortController();
     const starts = live.map(() => { let resolve; const p = new Promise((r) => { resolve = r; }); return { p, resolve }; });
     const held = live.map((session, i) => holdStream(session, starts[i].resolve, stop.signal));
+    let lateTimer;
     const allStarted = Promise.all(starts.map((s) => s.p)).then(() => true);
-    const late = new Promise((resolve) => setTimeout(() => resolve(false), HOLD_START_BOUND_MS));
-    if (!(await Promise.race([allStarted, late]))) {
-      stop.abort();
-      fail('hold', `not every stream started within ${HOLD_START_BOUND_MS} ms`);
+    const late = new Promise((resolve) => { lateTimer = setTimeout(() => resolve(false), startBoundMs); });
+    const started = await Promise.race([allStarted, late]);
+    clearTimeout(lateTimer);
+    let holdStart = null;
+    let holdEnd = null;
+    if (started) {
+      holdStart = pid !== null ? await serverSample(pid) : null;
+      await new Promise((resolve) => setTimeout(resolve, holdSeconds * 1000));
+      holdEnd = pid !== null ? await serverSample(pid) : null;
+    } else {
+      fail('hold', `not every stream started within ${startBoundMs} ms`);
     }
-    const holdStart = pid !== null ? await serverSample(pid) : null;
-    await new Promise((resolve) => setTimeout(resolve, holdSeconds * 1000));
-    const holdEnd = pid !== null ? await serverSample(pid) : null;
-    stop.abort();
+    stop.abort(); // ends the held streams and any setup still waiting for an answer
     const rows = await Promise.all(held);
-    hold = { streams: live.length, seconds: holdSeconds, rowsPerSecondEach: HOLD_ROWS_PER_SECOND, rowsReceived: rows.reduce((a, b) => a + b, 0) };
-    if (pid !== null) {
+    hold = { streams: live.length, seconds: holdSeconds, started, rowsPerSecondEach: HOLD_ROWS_PER_SECOND, rowsReceived: rows.reduce((a, b) => a + b, 0) };
+    if (pid !== null && started) {
       const idleCores = coresBetween(idleStart, idleEnd);
       const heldCores = coresBetween(holdStart, holdEnd);
       Object.assign(hold, {
@@ -303,13 +311,20 @@ async function main(args) {
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   let args;
+  let startBoundMs = HOLD_START_BOUND_MS;
   try {
     args = parseArgs(process.argv.slice(2));
+    if (process.env.LOAD_TEST_HOLD_START_MS !== undefined) {
+      startBoundMs = Number(process.env.LOAD_TEST_HOLD_START_MS);
+      if (!Number.isInteger(startBoundMs) || startBoundMs < 1) {
+        throw new Error('LOAD_TEST_HOLD_START_MS must be a positive number of milliseconds');
+      }
+    }
   } catch (e) {
     console.error(`load-test: ${e.message}`);
     process.exit(2);
   }
-  main(args).then((result) => {
+  main(args, startBoundMs).then((result) => {
     console.log(JSON.stringify(result));
     if (result.pass) {
       console.error('load-test: PASS');
