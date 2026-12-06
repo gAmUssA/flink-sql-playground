@@ -69,14 +69,16 @@ npx playwright test   # browser tests, static server + stubbed API, no backend
   npm run load-test -- http://localhost:9090 32 3 --pid=$!
   ```
 
-  Each user creates a session and runs DDL, a batch query and a bounded streaming query per round,
-  all users in step. The thresholds are constants at the top of `scripts/load-test.mjs`: no failed
+  Each user creates a session and runs DDL, a batch query and a bounded streaming query per round.
+  The users start together and run concurrently, each sending its next request when the previous
+  one is answered, so they drift apart over the rounds. The thresholds are constants at the top of `scripts/load-test.mjs`: no failed
   request (a `408 EXECUTION_TIMEOUT` or a stream error frame counts) and a batch p95 of at most
   5000 ms. A breach exits 1 and lists itself on stderr; a usage error exits 2. stdout is one JSON
   line: per request kind `n` (successful requests) and `p50`/`p95`/`max` in ms; `errors` keyed
-  `kind:reason`; `breaches` and `pass`. `--pid` adds `serverRssMb` (`start`, `peak`, `end`, read
-  with `ps`). `--hold-streams=N` (at most 90) then keeps one unbounded faker stream per user open
-  for N seconds and cancels it; with `--pid`, `hold.idleCores`, `heldCores` and `coresPerStream`
+  `kind:reason`; `breaches` and `pass`. `--pid` adds `serverRssMiB` (`start`, `peak`, `end` in MiB,
+  read with `ps`). `--hold-streams=N` (at most 90) then keeps one unbounded faker stream per user open
+  for N seconds and cancels it. `hold.started` is false, and the run fails, when a held stream does
+  not start within 60 s; with `--pid`, `hold.idleCores`, `heldCores` and `coresPerStream`
   give the CPU per running stream. Keep `-XX:ActiveProcessorCount`: the common ForkJoinPool is
   sized from it, and the stall of bean 483m showed only with a small pool. `QUARKUS_HTTP_PORT`
   moves the server off 9090.

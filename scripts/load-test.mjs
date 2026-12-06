@@ -4,12 +4,16 @@
 //   npm run load-test -- <base-url> <users> [rounds] [--hold-streams=<seconds>] [--pid=<server pid>]
 //
 // Every user creates a session, then runs a DDL statement, a batch query and a bounded streaming
-// query per round, all users in step. Prints one JSON line (latency per request kind, errors,
-// breaches) and exits 1 when the run breaches a threshold below, 2 on a usage error.
+// query per round. The users start together and run concurrently, each at its own pace: a user
+// sends its next request when its previous one is answered, so the users drift apart over the
+// rounds. Prints one JSON line (latency per request kind, errors, breaches) and exits 1 when the
+// run breaches a threshold below, 2 on a usage error.
+//
+// LOAD_TEST_HOLD_START_MS overrides how long the held streams may take to start (for the tests).
 //
 // --hold-streams=N  after the rounds, every user keeps one unbounded streaming query open for N
 //                   seconds, then cancels it: run with --pid to see the CPU each running stream costs.
-// --pid=P           samples the server process with ps: resident memory over the whole run, and CPU
+// --pid=P           samples the server process with ps: resident memory in MiB (ps reports KiB) over the whole run, and CPU
 //                   while idle and while the streams are held.
 //
 // AGENTS.md (Build and test) explains how to read the output.
@@ -127,7 +131,7 @@ export function parseCpuTime(text) {
 
 const run = promisify(execFile);
 
-/** Resident memory (MB) and CPU time used so far (s) of the server process, read with ps. */
+/** Resident memory (MiB; ps reports KiB) and CPU time used so far (s) of the server process, read with ps. */
 async function serverSample(pid) {
   let stdout;
   try {
@@ -135,8 +139,8 @@ async function serverSample(pid) {
   } catch (e) {
     throw new Error(`ps could not read process ${pid}: is --pid the server's process id? (${e.message.trim()})`);
   }
-  const [rssKb, time] = stdout.trim().split(/\s+/);
-  return { rssMb: Math.round(Number(rssKb) / 1024), cpuSeconds: parseCpuTime(time), at: performance.now() };
+  const [rssKiB, time] = stdout.trim().split(/\s+/);
+  return { rssMiB: Math.round(Number(rssKiB) / 1024), cpuSeconds: parseCpuTime(time), at: performance.now() };
 }
 
 /** CPU cores the server used between two samples (1.0 = one core busy the whole time). */
@@ -232,11 +236,11 @@ async function main(args, startBoundMs = HOLD_START_BOUND_MS) {
   let rssTimer = null;
   const sampleRss = async () => {
     const s = await serverSample(pid);
-    rss.peak = Math.max(rss.peak ?? 0, s.rssMb);
+    rss.peak = Math.max(rss.peak ?? 0, s.rssMiB);
     return s;
   };
   if (pid !== null) {
-    rss.start = (await sampleRss()).rssMb;
+    rss.start = (await sampleRss()).rssMiB;
     rssTimer = setInterval(() => {
       sampleRss().catch((e) => console.error(`load-test: warning: memory sample skipped: ${e.message}`));
     }, RSS_SAMPLE_EVERY_MS);
@@ -293,7 +297,7 @@ async function main(args, startBoundMs = HOLD_START_BOUND_MS) {
   })));
   if (pid !== null) {
     clearInterval(rssTimer);
-    rss.end = (await sampleRss()).rssMb;
+    rss.end = (await sampleRss()).rssMiB;
   }
 
   const summary = {
@@ -302,7 +306,7 @@ async function main(args, startBoundMs = HOLD_START_BOUND_MS) {
     wallSec: roundsSec,
     ...Object.fromEntries(Object.entries(latencies).map(([kind, values]) => [kind, latencyStats(values)])),
     errors,
-    ...(pid !== null ? { serverRssMb: rss } : {}),
+    ...(pid !== null ? { serverRssMiB: rss } : {}),
     ...(hold ? { hold } : {}),
   };
   const breaches = evaluate(summary);
