@@ -151,6 +151,15 @@ Bucket4j core, one bucket per tier and client IP in a size-capped Caffeine cache
 `{"error", "code": "RATE_LIMITED"}` with `Retry-After`. `quarkus.http.proxy.*` makes the client IP the
 `X-Forwarded-For` address. No production endpoint is limited yet. See [ADR 0010](adr/0010-shared-rate-limit.md).
 
+## Horizontal scale (proposed)
+
+The service runs as one replica, and every session lives in that one JVM. The proposed path to 50 and
+200 concurrent sessions is in [docs/design/horizontal-scale.md](design/horizontal-scale.md) and
+[ADR 0011](adr/0011-scale-out-with-addressable-workers.md) (status `proposed`). In order: scale up and
+measure; the client replays its DDL when a session is gone; admission control with `Retry-After`; then
+separate Railway worker services that sleep when idle, with `w1` placing each session and the client
+calling that session's worker directly.
+
 ## Frontend
 
 Vanilla HTML/CSS/JavaScript with no build step.
