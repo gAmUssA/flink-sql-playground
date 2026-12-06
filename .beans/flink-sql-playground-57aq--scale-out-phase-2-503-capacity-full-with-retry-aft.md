@@ -1,11 +1,11 @@
 ---
 # flink-sql-playground-57aq
 title: 'Scale-out phase 2: atomic session cap, Retry-After and a waiting room'
-status: in-progress
+status: completed
 type: task
 priority: normal
 created_at: 2026-12-06T06:42:19Z
-updated_at: 2026-12-06T09:52:56Z
+updated_at: 2026-12-06T09:53:43Z
 parent: flink-sql-playground-yz6o
 ---
 
@@ -55,4 +55,15 @@ Old = a page loaded before phase 2 (never sends placement=remote); new = phase 2
 - [x] B4: the icon tile is still under prefers-reduced-motion in every state
 - [x] B5: aria-disabled on Run while a press is ignored
 - [x] Advisories 1, 3, 4, 5: card copy for a pending build and an idle rate limit, title on #tb-status, short-pane hint, "rate limited" badge
-- [ ] Spec and prototype corrections in docs/design/admission-ux.md and admission-ux/prototype.html
+- [x] Spec and prototype corrections in docs/design/admission-ux.md and admission-ux/prototype.html
+
+### Summary of round 2
+
+- A create whose 201 body read is aborted or broken is a miss the wait retries; only a complete non-JSON body fails (`admAttempt`). Test: a real server that sends 201 headers and stalls.
+- Admission browser tests run on a paused page clock and step it one delay at a time.
+- One "Still waiting for a seat." a minute, never followed by the state sentence again.
+- Focus that was in the waiting card survives every redraw: same button, else Try again after a give-up, else Run (SPA and embed).
+- Reduced motion stills the icon tile in Waking, Full, Rate limited and Seat found (selector specificity, style.css and the prototype).
+- Run Query carries `aria-disabled` while it ignores a press.
+- Advisories: card copy for a pending Build Schema and an idle rate limit, `title` on `#tb-status`, "rate limited" badge, hint hidden under 120 px.
+- docs/design/admission-ux.md: waking-only budget 1:30, DOM focus order, new copy rows, badge, reduced-motion note, answers to its open questions.

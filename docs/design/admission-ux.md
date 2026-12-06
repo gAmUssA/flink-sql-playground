@@ -119,6 +119,8 @@ Run button states (both surfaces):
 | Idle, Ready | — | "Run Query", play icon | runs (or starts a wait) | runs |
 | Waking, Full, Rate limited | `none` (SPA load) | "Run Query" | sets `pending = run`; button turns into Cancel | same as pressing Run |
 | Waking, Full, Rate limited | `run` or `build` | **"Cancel"**, x icon, `.btn.run.is-waiting` (solid `--surface-2`, `--text`, `--border-strong`) | cancels the wait | **no-op** (never cancels; cancelling needs the visible button) |
+| A Run's or a build's wait, before any answer and in its first second | `run` or `build` | "Run Query", `aria-disabled="true"` | ignored (the wait is not real yet) | ignored |
+| Embed, schema build after the seat | — | "Run Query", `aria-disabled="true"` | ignored (the build runs; the query follows it) | ignored |
 | GaveUp | — | "Run Query" | same as Try again | same |
 | SeatFound | `run` | "Stop" (today's `.is-running`) | stops the query | — |
 
@@ -135,7 +137,7 @@ Build Schema (SPA) behaves like Run while waiting: it sets `pending = build`, an
 | Card hint | This usually takes a few seconds. Keep writing; nothing you type is lost. | This usually takes a few seconds. |
 | After 15 s: status | Still waking up the Flink cluster… | same |
 | After 15 s: hint | Taking longer than usual. Still trying; your SQL stays here. | Taking longer than usual. Still trying. |
-| After 15 s: meta line | Waiting 0:16 · stops after 3:00 | same |
+| After 15 s: meta line | Waiting 0:16 · stops after 1:30 | same |
 
 - The hint today says "takes up to half a minute". Production wakes in about 3.7 s (4.8 s worst,
   scale design section 8), so "a few seconds" is honest, and the 15 s escalation covers a slow wake.
@@ -144,6 +146,9 @@ Build Schema (SPA) behaves like Run while waiting: it sets `pending = build`, an
 - SPA at page load: the card shows only if the wake lasts longer than 1 s (no flash on a warm
   server). The status sentence is set at once, as today.
 - `aria-busy="true"` on `#results-container` while waking (today's behaviour).
+- The meta line shows the budget the wait is on: 1:30 while only network errors, time-outs and code-less
+  502/503/504 have come back (the waking-only cap), 3:00 once any answer carried a JSON code
+  (`CAPACITY_WAKING` included).
 
 ### 3.2 Full, waiting for a seat
 
@@ -155,6 +160,9 @@ Build Schema (SPA) behaves like Run while waiting: it sets `pending = build`, an
 | Countdown chip | Next try in 12 s → … → Trying now… | same | same |
 | Meta line | Waiting 0:48 · stops after 3:00 | same | same |
 | Card button | none (Run is Cancel) | "Stop trying" (ghost, x icon) | none (Run is Cancel) |
+
+With Build Schema pending (SPA only), the status sentence is the "Run pressed" one and the card hint
+is "Your schema builds by itself as soon as a seat frees up."
 
 - No queue position: there is no server queue (scale design section 4). The countdown is the time to
   the next try, rounded up to whole seconds; the meta line shows the time waited so far and the budget.
@@ -181,7 +189,7 @@ Build Schema (SPA) behaves like Run while waiting: it sets `pending = build`, an
   "no seat" variant; only waking answers make it the "did not wake" variant.
 - Icon `info`, colour `--text-2`, no red: nobody did anything wrong. Status dot grey (no `st-*`
   colour, add `.st-stopped` as the default dot) for "no seat"; the "did not wake" variant keeps today's
-  `st-error`. Badge "no seat" / "error".
+  `st-error`. Badge "no seat" / "error"; a rate-limit give-up (section 3.4) reads "rate limited", grey dot.
 - Try again starts a new wait with a fresh budget and **keeps the `pending` the last wait had**: after a
   page-load wait in the SPA (`pending = none`) it does not run a query nobody asked for. Run starts a new
   wait with `pending = run`.
@@ -195,8 +203,11 @@ copy differs:
 |---|---|---|
 | Status sentence | Too many requests. Retrying by itself… | same |
 | Card label | Too many requests | same |
-| Card hint | Many requests came from your network at once (a shared Wi-Fi does that). Your query runs by itself in a moment. | Your network sent many requests at once. Your query runs by itself in a moment. |
+| Card hint, Run pending | Many requests came from your network at once (a shared Wi-Fi does that). Your query runs by itself in a moment. | Your network sent many requests at once. Your query runs by itself in a moment. |
+| Card hint, nothing pending (SPA page load) | Many requests came from your network at once (a shared Wi-Fi does that). We keep trying; press Run and it starts as soon as we get in. | — |
+| Card hint, Build Schema pending | Many requests came from your network at once (a shared Wi-Fi does that). Your schema builds by itself in a moment. | — |
 | Retry-After beyond the budget: status / hint | Too many requests. Try again in 25 min. / Too many requests came from your network. Try again in 25 min; your SQL stays here. | same |
+| Retry-After beyond the budget: badge | rate limited (grey dot, `st-stopped`) | — (the embed has no status bar) |
 
 Bean 57aq's matrix calls this state "Slow down"; the design uses "Too many requests" instead,
 because at a workshop the person reading it did nothing fast: the room's shared IP did.
@@ -233,7 +244,9 @@ Back to Idle: the normal empty state, status "Stopped waiting. Press Run to try 
 - `setStatus()` is called **once on entering a state**, with the sentence from section 3, and never
   with a number that ticks. No countdown, no elapsed time ever goes into `#status-text`.
 - Reminders: in Waking after 15 s ("Still waking up the Flink cluster…"), and in Full or Rate limited
-  once per 60 s ("Still waiting for a seat."). At most one announcement a minute.
+  once per 60 s ("Still waiting for a seat."). At most one announcement a minute. A reminder is not a
+  state: the retry after it, with the same answer, announces nothing (it does not repeat the state
+  sentence).
 - The countdown chip and the meta line are `aria-hidden="true"`. They update every second for sighted
   users only.
 - A retry that comes back with the same state announces nothing.
@@ -244,11 +257,17 @@ Back to Idle: the normal empty state, status "Stopped waiting. Press Run to try 
 
 - Entering any waiting state never moves focus: the user may be typing in the editor.
 - When the control that has focus disappears (Cancel when the seat comes, "Stop trying", "Try again"),
-  move focus to the Run button. `GaveUp` reached while focus is on Cancel moves it to "Try again".
+  move focus to the Run button. `GaveUp` reached while focus is on Cancel or on "Stop trying" moves it
+  to "Try again".
+- A redraw of the card (Full turning into Rate limited, a second render after a give-up) keeps focus on
+  the same button when the new card has it.
 - Use `aria-disabled`, never `disabled`, on any button that is busy, as the not-found card already does.
+  Run Query carries it while a press is ignored (the table in section 3).
+- The toolbar pill (`#tb-status`) truncates a long sentence at 1280 px; its `title` carries the whole
+  sentence.
 
-**Keyboard:** every control is a native `<button>` (Enter and Space). Tab order: Run (Cancel) →
-toolbar → editor → card button. Esc does nothing new (it already closes popovers and the maximized
+**Keyboard:** every control is a native `<button>` (Enter and Space). Tab order follows the DOM: Run
+(Cancel) → toolbar → result tabs → card button. Esc does nothing new (it already closes popovers and the maximized
 panel; overloading it to cancel a wait would cancel by accident). Touch targets: 44 px on
 `pointer: coarse` (existing rule pattern).
 
@@ -264,6 +283,10 @@ panel; overloading it to cancel a wait would cancel by accident). Touch targets:
 
 Only transform and opacity animate; nothing moves the layout. The card's text never animates.
 
+The reduced-motion rule has to be as specific as the rules that start the motion
+(`.adm.is-wait .rv-empty-ic`, `.adm.is-wake .rv-empty-ic`, `.adm.is-done .rv-empty-ic`); a shorter
+selector such as `.adm .rv-empty-ic` loses to them and the tile keeps moving.
+
 ## 6. CSS and markup to add
 
 The block between `PROPOSED` markers in `admission-ux/prototype.html` is the CSS to copy into
@@ -276,6 +299,8 @@ The block between `PROPOSED` markers in `admission-ux/prototype.html` is the CSS
   the meta line in a short pane (embed with Schema open, phone held sideways). Check that the size
   containment does not change the results pane's layout; if it does, use `@media (max-height: 560px)`
   inside `embed.css` instead.
+- `@container (max-height: 120px)` also hides the card hint (a very short embed): the label, the
+  countdown and the button stay.
 - Embed icon tile 40 px instead of 56 px.
 - No new colour: amber `--op-uu`, green `--op-i`, and the text tokens. `--accent` is not used for
   any new text (it is user-selectable).
@@ -344,10 +369,25 @@ editor's text at seat time, and `contrast.js` on the Full, Gave up and Seat foun
 
 1. Which status does the server ship for "full": 429 `SESSION_LIMIT_EXCEEDED` (bean 57aq) or 503
    `CAPACITY_FULL` (brief, scale design)? The client handles both; the tests should stub both.
+
+   **Answer (phase 2):** 429 `SESSION_LIMIT_EXCEEDED` with `Retry-After` (5-30 s), per bean 57aq. The
+   client classifies by the body's `code` first, so a 503 `CAPACITY_FULL` reads as Full too
+   (`src/test/js/admission.test.js`).
 2. `RATE_LIMITED` is keyed by client IP (ADR 0010). A conference room behind one NAT shares one IP, so
    a tight session-create limit would rate-limit the whole room at once. Size that tier for 50 users on
    one IP, or the "Too many requests" state becomes the common one.
+
+   **Answer (phase 2):** no endpoint is rate-limited today. The proposed create tier (bean on62, 5 a
+   minute per IP) would refuse about 40 of a 50-person room's first 50 creates, before the seat cap;
+   the proposed execute tier (bean weay, 30 a minute per IP) would pass about 60 of the 120-150 runs
+   and plans 30 seated people send. Both tiers need sizing for a room behind one IP before they ship.
 3. `container-type: size` on `.results-body`: confirm it changes nothing in the existing layout tests
    (`desktop.spec.js`, `landscape.spec.js`), or fall back to the media query in section 6.
+
+   **Answer (phase 2):** kept. The desktop, landscape, mobile and embed suites pass with it, and the
+   screenshots match.
 4. Should the SPA keep warming (`warmUp()`) right after a seat is granted at load? It runs two probe
    queries on a seat that was just scarce; harmless, but it holds the seat busier for a second.
+
+   **Answer (phase 2):** no. After a wait that saw a Full or Rate limited answer the SPA skips
+   `warmUp()`; after a fast or waking-only seat it warms up as before.
