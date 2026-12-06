@@ -11,13 +11,24 @@ const site = require(path.join(__dirname, '../../../scripts/build-static-site.js
 const API = 'https://api.example.com';
 const HEADER_CSP = "default-src 'self'; frame-ancestors 'none'; script-src 'self' https://cdn.jsdelivr.net; connect-src 'self' https://cdn.jsdelivr.net";
 
-test('meta CSP adds the api origin to connect-src and drops frame-ancestors', () => {
+test('meta CSP adds the workers and the api origin to connect-src and drops frame-ancestors', () => {
   assert.equal(site.metaCsp(HEADER_CSP, API),
-    "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; connect-src 'self' https://cdn.jsdelivr.net https://api.example.com");
+    "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; connect-src 'self' https://cdn.jsdelivr.net https://*.sql.selectstar.stream https://api.example.com");
 });
 
 test('meta CSP adds connect-src when the header has none', () => {
-  assert.equal(site.metaCsp("default-src 'self'", API), "default-src 'self'; connect-src 'self' https://api.example.com");
+  assert.equal(site.metaCsp("default-src 'self'", API), "default-src 'self'; connect-src 'self' https://*.sql.selectstar.stream https://api.example.com");
+});
+
+test('meta CSP lists the workers once when the header already allows them', () => {
+  assert.equal(site.metaCsp("connect-src 'self' https://*.sql.selectstar.stream", API),
+    "connect-src 'self' https://*.sql.selectstar.stream https://api.example.com");
+});
+
+test('the backend CSP in application.properties allows self and the workers', () => {
+  const props = fs.readFileSync(path.join(__dirname, '../../main/resources/application.properties'), 'utf8');
+  const connect = site.readCsp(props).split(';').map((d) => d.trim()).find((d) => d.startsWith('connect-src'));
+  assert.equal(connect, "connect-src 'self' https://*.sql.selectstar.stream");
 });
 
 test('readCsp finds the header value in application.properties', () => {
@@ -57,7 +68,7 @@ test('build produces a site with base, config, CSP and 404 fallback', () => {
     const index = fs.readFileSync(path.join(out, 'index.html'), 'utf8');
     assert.match(index, /<base href="\/flink-sql-playground\/" \/>/);
     assert.ok(result.files.includes('js/editor.bundle.js'));
-    assert.match(index, /connect-src 'self' https:\/\/api\.example\.com/);
+    assert.match(index, /connect-src 'self' https:\/\/\*\.sql\.selectstar\.stream https:\/\/api\.example\.com/);
     assert.doesNotMatch(index, /jsdelivr/);
     assert.doesNotMatch(index, /frame-ancestors/);
     assert.equal(fs.readFileSync(path.join(out, '404.html'), 'utf8'), index);
@@ -67,7 +78,7 @@ test('build produces a site with base, config, CSP and 404 fallback', () => {
     assert.ok(result.files.includes('js/embed-params.js'));
     const embed = fs.readFileSync(path.join(out, 'embed.html'), 'utf8');
     assert.match(embed, /<base href="\/flink-sql-playground\/" \/>/);
-    assert.match(embed, /connect-src 'self' https:\/\/api\.example\.com/);
+    assert.match(embed, /connect-src 'self' https:\/\/\*\.sql\.selectstar\.stream https:\/\/api\.example\.com/);
     assert.match(embed, /data-embed="1"/);
     assert.equal(fs.readFileSync(path.join(out, 'js/config.js'), 'utf8').trim().split('\n').pop(),
       'window.API_BASE = "https://api.example.com";');

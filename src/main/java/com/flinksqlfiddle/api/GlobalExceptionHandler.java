@@ -52,11 +52,17 @@ public class GlobalExceptionHandler {
                 new ErrorResponse(e.getMessage(), "FIDDLE_NOT_FOUND"));
     }
 
+    /**
+     * Every seat is taken. Status and code are unchanged since before phase 2, so pages loaded
+     * earlier keep working; {@code Retry-After} (whole seconds, at least 1) tells a phase 2 client
+     * when to try again (ADR 0010 error contract, docs/design/horizontal-scale.md section 4).
+     */
     @ServerExceptionMapper
     public RestResponse<ErrorResponse> handleSessionLimitExceeded(SessionLimitExceededException e) {
-        log.warn("Session limit exceeded: {}", e.getMessage());
-        // 429 Too Many Requests
+        log.warn("Session limit exceeded: {} (retry in {}s)", e.getMessage(), e.retryAfterSeconds());
         return RestResponse.ResponseBuilder.<ErrorResponse>create(429)
+                .header("Retry-After", Long.toString(Math.max(1, e.retryAfterSeconds())))
+                .type(jakarta.ws.rs.core.MediaType.APPLICATION_JSON_TYPE)
                 .entity(new ErrorResponse(e.getMessage(), "SESSION_LIMIT_EXCEEDED"))
                 .build();
     }

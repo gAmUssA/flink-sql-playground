@@ -54,6 +54,14 @@ It is an `ErrorResponse` with no extra fields. `SESSION_LIMIT_EXCEEDED` (too man
 The media type is forced to JSON, whatever the limited route produces. The UI copy for
 `RATE_LIMITED` is not part of this change.
 
+**Note, 2026-12-06 (phase 2 of ADR 0011, bean `57aq`).** `SESSION_LIMIT_EXCEEDED` keeps its status,
+code and body, and now also carries `Retry-After`: whole seconds, spread uniformly over 5 to 30 s,
+at least 1. Pages loaded before phase 2 ignore the header and behave as before. Every response
+lists `Retry-After` in `Access-Control-Expose-Headers` (`quarkus.http.cors.exposed-headers`), so a
+page on another origin can read it for both 429 codes. The client tells the two apart by `code`
+alone. The full status/code matrix, including `503 CAPACITY_WAKING` reserved for phase 3, is in
+`docs/design/horizontal-scale.md` section 4. This decision is otherwise unchanged.
+
 ### Client key
 
 The key is `<tier>:<client address>`: the client IP, never the `Origin` (embed requests come from

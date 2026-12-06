@@ -118,8 +118,9 @@ the fragment never reaches a server.
 Example: `https://<host>/embed.html?autorun=1&tab=changelog#f=v1.…`
 
 - **No session until Run.** A page with five embeds opens none on load. The first Run says "Waking up
-  the Flink cluster…" while an idle backend starts (up to about half a minute), builds the schema, then
-  runs the query.
+  the Flink cluster…" while an idle backend starts (a few seconds), builds the schema, then runs the
+  query. When every seat is taken it waits for one by itself, for up to 3 minutes, and Run turns into
+  Cancel meanwhile.
 - **Size.** Give it at least 400 px of width and 400 px of height; 480 px is the default.
 - **Who may embed.** `embed.html` is the only page the backend lets other sites frame (`frame-ancestors *`);
   the app and the API refuse framing. Set `EMBED_FRAME_ANCESTORS` (space-separated origins) to restrict it.

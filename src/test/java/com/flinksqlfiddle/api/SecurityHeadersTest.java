@@ -44,6 +44,17 @@ class SecurityHeadersTest {
                 .header("Content-Security-Policy", containsString("frame-ancestors 'none'"));
     }
 
+    /** Both pages may call their own origin and the session workers (ADR 0011), nothing else. */
+    @Test
+    void connectSrcAllowsSelfAndTheSessionWorkers() {
+        for (String page : new String[] {"/", "/embed.html"}) {
+            given()
+                    .when().get(page)
+                    .then().statusCode(200)
+                    .header("Content-Security-Policy", containsString("connect-src 'self' https://*.sql.selectstar.stream"));
+        }
+    }
+
     // --- Framing (ADR 0008): the embed page may be framed, nothing else may. ---
 
     @Test

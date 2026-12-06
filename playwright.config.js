@@ -37,6 +37,10 @@ module.exports = defineConfig({
     ...['chromium', 'webkit'].map((browserName) => ({
       name: `embed-phone-${browserName}`, testMatch: /embed\.spec\.js/, use: { ...devices['iPhone 13'], browserName, viewport: { width: 390, height: 844 } },
     })),
+    // Session admission and placement: both pages, served by the backend and by the Pages build.
+    ...['chromium', 'webkit'].map((browserName) => ({
+      name: `admission-${browserName}`, testMatch: /admission\.spec\.js/, use: { browserName, viewport: { width: 1280, height: 800 } },
+    })),
     { name: 'desktop-chromium', testMatch: /(desktop|editor|results-bars|job-graph|timeline|table-not-found)\.spec\.js/, use: { browserName: 'chromium', viewport: { width: 1280, height: 800 } } },
     { name: 'desktop-webkit', testMatch: /(editor|results-bars|job-graph|timeline|table-not-found)\.spec\.js/, use: { browserName: 'webkit', viewport: { width: 1280, height: 800 } } },
   ],

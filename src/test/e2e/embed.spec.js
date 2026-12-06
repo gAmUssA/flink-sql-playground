@@ -50,6 +50,9 @@ const ready = async (page, i = 0) => {
   return f;
 };
 
+/** The create-session call, whatever its query string (?placement=remote). */
+const isCreate = (url) => url.pathname.endsWith('/api/sessions');
+
 /** Every /api request the page and its frames make. */
 function apiCalls(page) {
   const calls = [];
@@ -57,8 +60,11 @@ function apiCalls(page) {
   return calls;
 }
 
-async function open(page, frames, { wakePause = 50 } = {}) {
-  await page.addInitScript((ms) => { window.EMBED_WAKE_PAUSE_MS = ms; }, wakePause);
+async function open(page, frames, { wakePause = 50, wakeBudget } = {}) {
+  await page.addInitScript(([ms, budget]) => {
+    window.EMBED_WAKE_PAUSE_MS = ms;
+    if (budget) window.ADMISSION_WAKE_BUDGET_MS = budget; // how long a backend may stay asleep (90 s by default)
+  }, [wakePause, wakeBudget]);
   await stubApi(page);
   const calls = apiCalls(page);
   await hostPage(page, frames);
@@ -169,13 +175,17 @@ test('the first Run builds the schema once; a second Run only runs the query', a
 test('a double click on Run opens one session and runs once', async ({ page, isMobile }) => {
   test.skip(isMobile);
   const calls = await open(page, [{ src: embedSrc(), width: 600, height: 500 }]);
-  await page.route('**/api/sessions', async (route) => { await new Promise((r) => setTimeout(r, 600)); await route.fallback(); });
+  // The create is held until both extra presses are in, whatever the machine's speed.
+  let release;
+  const held = new Promise((r) => { release = r; });
+  await page.route(isCreate, async (route) => { await held; await route.fallback(); });
   const f = await ready(page);
   const run = f.locator('#run-query-btn');
   await run.click();
   await expect(f.locator('#results-container')).toContainText('Waking up the Flink cluster');
   await run.click({ force: true }).catch(() => {});
   await f.locator('body').press('Control+Enter').catch(() => {});
+  release();
   await expect(f.locator('.rv-table tbody tr')).toHaveCount(5);
   expect(calls.filter((c) => c === 'POST /api/sessions')).toHaveLength(1);
   expect(calls.filter((c) => c.endsWith('/execute/stream'))).toHaveLength(1);
@@ -185,14 +195,19 @@ test('cold start: a sleeping backend answers 503, the embed says so and keeps tr
   test.skip(isMobile);
   const calls = await open(page, [{ src: embedSrc(), width: 600, height: 500 }]);
   let attempts = 0;
-  await page.route('**/api/sessions', async (route) => {
+  // The third create (the one that wakes) is held until the waking state has been read.
+  let release;
+  const woken = new Promise((r) => { release = r; });
+  await page.route(isCreate, async (route) => {
     if (route.request().method() === 'POST' && ++attempts <= 2) return route.fulfill({ status: 503, body: 'upstream starting' });
+    if (route.request().method() === 'POST') await woken;
     return route.fallback();
   });
   const f = await ready(page);
   await f.locator('#run-query-btn').click();
   await expect(f.locator('#results-container')).toContainText('Waking up the Flink cluster…');
   await expect(f.locator('#status-text')).toHaveText('Waking up the Flink cluster…');
+  release();
   await expect(f.locator('.rv-table tbody tr')).toHaveCount(5);
   expect(attempts).toBe(3);
   expect(calls.filter((c) => c === 'POST /api/sessions')).toHaveLength(3);
@@ -200,21 +215,25 @@ test('cold start: a sleeping backend answers 503, the embed says so and keeps tr
 
 test('a backend that never wakes gives up with a message, and Run tries again', async ({ page, isMobile }) => {
   test.skip(isMobile);
-  await open(page, [{ src: embedSrc(), width: 600, height: 500 }]);
+  await open(page, [{ src: embedSrc(), width: 600, height: 500 }], { wakeBudget: 1500 });
   let attempts = 0;
-  await page.route('**/api/sessions', (route) => { attempts++; return route.fulfill({ status: 502, body: 'bad gateway' }); });
+  await page.route(isCreate, (route) => { attempts++; return route.fulfill({ status: 502, body: 'bad gateway' }); });
   const f = await ready(page);
   await f.locator('#run-query-btn').click();
   await expect(f.locator('#status-text')).toHaveText('The Flink cluster did not wake up. Press Run to try again.', { timeout: 15000 });
-  expect(attempts).toBe(8);
+  expect(attempts).toBeGreaterThan(2); // retried every 50 ms until the 1.5 s budget ran out
   await expect(f.locator('#run-query-btn')).toBeEnabled();
+  await expect(f.locator('#run-query-btn .run-label')).toHaveText('Run Query');
+  const tried = attempts;
+  await f.locator('#run-query-btn').click();
+  await expect.poll(() => attempts).toBeGreaterThan(tried);
 });
 
 test('a session that expired is replaced on the next Run', async ({ page, isMobile }) => {
   test.skip(isMobile);
   const calls = await open(page, [{ src: embedSrc(), width: 600, height: 500 }]);
   let sessions = 0;
-  await page.route('**/api/sessions', (route) => (route.request().method() === 'POST'
+  await page.route(isCreate, (route) => (route.request().method() === 'POST'
     ? route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify({ sessionId: `s${++sessions}` }) }) : route.fallback()));
   let expired = false;
   await page.route('**/api/sessions/s1/execute/stream', (route) => {
@@ -381,7 +400,7 @@ test('the waking and failure states keep 4.5:1 contrast in every theme', async (
   for (const theme of ['nebula', 'carbon', 'cobalt']) {
     await page.unrouteAll();
     await open(page, [{ src: embedSrc(`?theme=${theme}`), width: 700, height: 500 }]);
-    await page.route('**/api/sessions', () => {}); // never answers: stays in the waking state
+    await page.route(isCreate, () => {}); // never answers: stays in the waking state
     const f = await ready(page);
     await f.locator('#run-query-btn').click();
     await expect(f.locator('#results-container')).toContainText('Waking up the Flink cluster');
@@ -474,7 +493,7 @@ test('a session request that hangs times out, retries, and leaves Run usable', a
   test.skip(isMobile || browserName !== 'chromium', 'WebKit under Playwright does not abort a request its route is holding');
   await open(page, [{ src: embedSrc(), width: 500, height: 400 }]);
   let attempts = 0;
-  await page.route('**/api/sessions', (route) => { if (route.request().method() === 'POST' && ++attempts === 1) return; return route.fallback(); });
+  await page.route(isCreate, (route) => { if (route.request().method() === 'POST' && ++attempts === 1) return; return route.fallback(); });
   const f = await ready(page);
   await f.locator('#run-query-btn').click();
   await expect(f.locator('.rv-table tbody tr')).toHaveCount(5, { timeout: 25000 });

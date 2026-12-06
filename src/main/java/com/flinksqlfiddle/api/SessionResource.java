@@ -13,6 +13,7 @@ import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.core.MediaType;
 import org.jboss.resteasy.reactive.RestResponse;
 
@@ -29,9 +30,14 @@ public class SessionResource {
         this.executionService = executionService;
     }
 
+    /**
+     * {@code placement=remote} says the client can use a session placed on another worker (its
+     * {@code apiBase}, ADR 0011). Phase 2 has no workers: the parameter is accepted and ignored,
+     * and the answer never carries an {@code apiBase}.
+     */
     @POST
     @RunOnVirtualThread
-    public RestResponse<SessionResponse> createSession() {
+    public RestResponse<SessionResponse> createSession(@QueryParam("placement") String placement) {
         String sessionId = sessionManager.createSession();
         return RestResponse.status(RestResponse.Status.CREATED, new SessionResponse(sessionId));
     }

@@ -31,6 +31,9 @@ const ICONS = {
   ext: '<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
   code: '<path d="M16 18l6-6-6-6M8 6l-6 6 6 6"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  hourglass: '<path d="M6 2h12M6 22h12M7 2v3.5a5 5 0 0 0 10 0V2M7 22v-3.5a5 5 0 0 1 10 0V22"/>',
+  check: '<path d="M20 6L9 17l-5-5"/>',
+  refresh: '<path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>',
   dot: '<circle cx="12" cy="12" r="4" fill="currentColor" stroke="none"/>',
   x: '<path d="M18 6L6 18M6 6l12 12"/>',
   filter: '<path d="M3 5h18l-7 8v5l-4 2v-7L3 5z"/>',
@@ -120,11 +123,23 @@ let activeStreamController = null;
 let currentMode = 'STREAMING';
 let activeTab = 'table';
 
-// Backend API base. Empty string = same-origin (the bundled deployment). When the static
-// frontend is hosted separately from the backend, set `window.API_BASE` to the backend
-// origin (e.g. via a small config.js loaded before app.js); every /api call goes through api().
-const API_BASE = (window.API_BASE || '').replace(/\/+$/, '');
-function api(path) { return API_BASE + path; }
+// Backend API bases (ADR 0011, docs/design/horizontal-scale.md section 2).
+// The control API creates sessions and serves fiddles and build info. Empty = same origin (the
+// bundled deployment); the static GitHub Pages build sets `window.API_BASE` (js/config.js) to the
+// backend origin. It is never location.origin: on Pages that is a static host.
+const CONTROL_API_BASE = (window.API_BASE || '').replace(/\/+$/, '');
+// A create may answer with an `apiBase`: the worker that holds the session. Only the session
+// workers are accepted; anything else fails the create. Phase 2 servers never send one.
+const WORKER_ORIGIN = /^https:\/\/w[0-9]+\.sql\.selectstar\.stream$/;
+// Where every call on the current session goes: its worker, or the control API.
+let sessionApiBase = CONTROL_API_BASE;
+function api(path) { return CONTROL_API_BASE + path; }
+function sessionApi(path) { return sessionApiBase + path; }
+// The session base a create answer names, or null when the answer names one the client must refuse.
+function sessionBaseFrom(data) {
+  if (data.apiBase === undefined || data.apiBase === null) return CONTROL_API_BASE;
+  return typeof data.apiBase === 'string' && WORKER_ORIGIN.test(data.apiBase) ? data.apiBase : null;
+}
 
 // Results model
 const R = {
@@ -163,6 +178,9 @@ let renderScheduled = false;
 function setStatus(text, state) {
   const el = document.getElementById('status-text');
   if (el) el.textContent = text;
+  // The toolbar pill truncates a long sentence: its tooltip carries the whole of it.
+  const pill = document.getElementById('tb-status');
+  if (pill) pill.title = text;
   // Phones show the same status in the status bar instead of the toolbar.
   const phoneText = document.getElementById('sb-phone-status-text');
   if (phoneText) phoneText.textContent = text;
@@ -308,10 +326,11 @@ function initEditors() {
     // An embed builds its schema once per session, so the schema is read-only there.
     readOnly: EMBED,
     // The button is disabled while a build runs; the shortcut must not start a second one.
-    onRun: () => { if (!document.getElementById('build-schema-btn').disabled) buildSchema(); }
+    onRun: () => { if (!document.getElementById('build-schema-btn').disabled) buildSchemaFromButton(); }
   });
   queryEditor = FlinkEditor.create(document.getElementById('query-editor'), {
-    value: first ? first.query : '', label: 'Query editor', onRun: () => { if (!R.running) runQuery(); }
+    // Mod-Enter runs, but never cancels a wait for a seat: cancelling needs the visible button.
+    value: first ? first.query : '', label: 'Query editor', onRun: () => { if (!R.running && !admWaiting()) runQuery(); }
   });
   if (first) setMode(first.mode);
   updateEditorTables();
@@ -323,54 +342,324 @@ function initEditors() {
 }
 document.addEventListener('DOMContentLoaded', initEditors);
 
-/* ============================== Session ============================== */
-// Resolves once the session exists (or failed: sessionId stays null). Callers share one request,
-// so a double Run or a second caller never opens a second session.
+/* ============================== Session and admission ============================== */
+// A create may find every seat taken, the client over its rate limit, or the backend asleep. The
+// page then waits for a seat by itself, inside one budget, and says so in the results area
+// (docs/design/admission-ux.md; the decisions are in js/admission.js). The SPA starts a wait at
+// page load with nothing pending; Run or Build Schema with no session start one or join it, and
+// the pending action runs as soon as a seat comes.
+const ADM_BUDGET_MS = Number(window.ADMISSION_BUDGET_MS) || Admission.BUDGET_MS; // overrides are for browser tests
+const ADM_WAKE_BUDGET_MS = Number(window.ADMISSION_WAKE_BUDGET_MS) || Math.min(Admission.WAKE_BUDGET_MS, ADM_BUDGET_MS);
+const ADM_ATTEMPT_MS = 10000;  // one try may wait this long before it counts as a miss
+const WAKE_PAUSE_MS = Number(window.EMBED_WAKE_PAUSE_MS) || 5000; // pause after a network error
+const ADM_SLOW_MS = 1000;      // a first try slower than this shows the waking state (no flash on a warm server)
+const ADM_WAKE_SLOW_MS = 15000; // waking longer than this says so
+const ADM_REMINDER_MS = 60000; // at most one "still waiting" announcement a minute
+const ADM_SEAT_FOUND_MS = 2000; // a wait shorter than this was a fast wake, not worth a "Seat found"
+// The client's jitter draw, in [0, 1). Browser tests pin it with window.ADMISSION_JITTER.
+const admRandom = () => (typeof window.ADMISSION_JITTER === 'number' ? window.ADMISSION_JITTER : Math.random());
+
+const ADM = {
+  wait: null,          // the wait in progress, see admit()
+  pending: 'none',     // 'none' | 'run' | 'build': what runs when the seat comes
+  gaveUp: null,        // { variant: 'seat' | 'wake' | 'rate', retryAfterS, pending } once a wait gave up
+  seatCard: false,     // "Seat found" holds the results area until the first result, row, error or Stop
+  seatJustGranted: false, // read once by the run that the seat started: it replaces "Compiling plan…"
+  seatWasScarce: false,   // the last seat came after a full or rate-limited answer
+};
+
+// Resolves once the session exists or the wait ended without one (gave up, cancelled, failed):
+// sessionId stays null then. Callers share one wait, so a double Run never opens two sessions.
 let sessionRequest = null;
 function ensureSession() {
   if (sessionId) return Promise.resolve();
-  if (!sessionRequest) sessionRequest = (EMBED ? createSessionWithRetry() : createSession()).finally(() => { sessionRequest = null; });
+  if (!sessionRequest) {
+    const request = admit().finally(() => { if (sessionRequest === request) sessionRequest = null; });
+    sessionRequest = request;
+  }
   return sessionRequest;
 }
 
-// The Railway app sleeps when idle: the first request meets a cold start, which can answer 502/503
-// or time out for a while. An embed is often that first request, so it keeps trying for ~40 s.
-const WAKE_ATTEMPTS = 8;
-const WAKE_ATTEMPT_MS = 10000; // one try may wait this long before it counts as a miss
-const WAKE_PAUSE_MS = Number(window.EMBED_WAKE_PAUSE_MS) || 5000; // the override is for browser tests
-async function createSessionWithRetry() {
-  for (let attempt = 1; attempt <= WAKE_ATTEMPTS; attempt++) {
-    setStatus('Waking up the Flink cluster…', 'compiling');
-    const outcome = await createSession({ quiet: true });
-    if (outcome !== 'retry' || attempt === WAKE_ATTEMPTS) {
-      if (outcome === 'retry') setStatus('The Flink cluster did not wake up. Press Run to try again.', 'error');
-      return;
+// Waits for a seat with `kind` pending. Resolves true when the session exists and this action is
+// still the one to run; false after Cancel, a give-up or a failure.
+async function waitForSeat(kind) {
+  if (sessionId) return true;
+  if (ADM.pending === 'none') ADM.pending = kind;
+  if (ADM.wait) admUpdate(ADM.wait);
+  await ensureSession();
+  if (!sessionId || ADM.pending !== kind) return false;
+  ADM.pending = 'none';
+  syncRunButton();
+  return true;
+}
+
+function admWaiting() { return !!ADM.wait && ADM.pending !== 'none'; }
+
+async function admit() {
+  const w = {
+    s: Admission.newWait(),   // the decision state (js/admission.js)
+    startedAt: performance.now(),
+    trying: false, slow: false, cancelled: false, escalated: false,
+    nextAt: 0, delayMs: 0, controller: null, wakeUp: null,
+    stateSaid: null, saidAt: 0, cardKey: null, // stateSaid: the last state sentence; saidAt: the last announcement
+  };
+  ADM.wait = w;
+  ADM.gaveUp = null;
+  ADM.seatCard = false;
+  w.slowTimer = setTimeout(() => { w.slow = true; admUpdate(w); }, ADM_SLOW_MS);
+  w.ticker = setInterval(() => admTick(w), 1000);
+  try {
+    admUpdate(w);
+    for (;;) {
+      w.trying = true;
+      admRefresh(w);
+      const answer = await admAttempt(w);
+      w.trying = false;
+      if (ADM.wait !== w) return;             // cancelled meanwhile
+      const event = Admission.classify(answer);
+      if (event === 'success') { admGranted(w, answer.body); return; }
+      if (event === 'failed') { admFailed(answer.message || `Failed to create session (HTTP ${answer.status})`); return; }
+      const next = Admission.step(w.s, { event, retryAfterS: answer.retryAfterS }, performance.now(),
+        { budgetMs: ADM_BUDGET_MS, wakeBudgetMs: ADM_WAKE_BUDGET_MS, networkPauseMs: WAKE_PAUSE_MS, rand: admRandom() });
+      w.s = next.wait;
+      if (next.gaveUp) { admGiveUp(w, next.gaveUp, next.retryAfterS); return; }
+      w.delayMs = next.delayMs;
+      w.nextAt = performance.now() + next.delayMs;
+      admUpdate(w);
+      admRefresh(w, true);
+      await new Promise((resolve) => { w.wakeUp = resolve; w.sleep = setTimeout(resolve, next.delayMs); });
+      w.wakeUp = null;
+      if (ADM.wait !== w) return;
     }
-    await new Promise((resolve) => setTimeout(resolve, WAKE_PAUSE_MS));
+  } finally {
+    clearTimeout(w.slowTimer);
+    clearInterval(w.ticker);
+    if (ADM.wait === w) ADM.wait = null;
+    syncRunButton();
   }
 }
 
-// Resolves 'ok', 'retry' (the backend may still be waking) or 'failed' (retrying will not help).
-async function createSession({ quiet = false } = {}) {
+// One create. Resolves { status, code, retryAfterS, body, message } for an HTTP answer, or { error }
+// when fetch or the body read failed (network error, a CORS-less 502), the try timed out, or Cancel
+// aborted it.
+async function admAttempt(w) {
+  const controller = new AbortController();
+  w.controller = controller;
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, ADM_ATTEMPT_MS);
   try {
-    // An embed bounds each attempt: a hung request must not leave Run disabled for good.
-    const res = await fetch(api('/api/sessions'), quiet ? { method: 'POST', signal: AbortSignal.timeout(WAKE_ATTEMPT_MS) } : { method: 'POST' });
-    if (res.status === 429) { setStatus('Session limit reached — try later', 'error'); return 'failed'; }
-    if (quiet && [502, 503, 504].includes(res.status)) return 'retry';
-    if (!res.ok) throw new Error('Failed to create session');
-    const data = await res.json();
-    sessionId = data.sessionId;
-    setStatus('Session ready', 'ready');
-    setStateBadge('ready', 'ready');
-    const el = document.getElementById('status-session');
-    if (el) el.innerHTML = `${iconSvg('dot', 9)} session ${sessionId.substring(0, 8)}`;
-    return 'ok';
+    // placement=remote: this client can use a session on another worker (ADR 0011).
+    const res = await fetch(api('/api/sessions?placement=remote'), { method: 'POST', signal: controller.signal });
+    // Reading the body can fail like the request: a time-out or Cancel aborts it, a dropped
+    // connection breaks it. Those reach the catch below as a miss. Only a complete body that is not
+    // JSON reads as no body.
+    const text = await res.text();
+    let body = null;
+    try { body = JSON.parse(text); } catch (err) { if (!(err instanceof SyntaxError)) throw err; }
+    const code = body && typeof body.code === 'string' ? body.code : null;
+    return { status: res.status, code, retryAfterS: Admission.parseRetryAfter(res.headers.get('Retry-After')), body,
+      message: body && typeof body.error === 'string' ? body.error : null };
   } catch (err) {
-    if (quiet && (err instanceof TypeError || err.name === 'TimeoutError')) return 'retry'; // fetch itself failed: network error or a CORS-less 502
-    setStatus('Error: ' + err.message, 'error');
-    return 'failed';
+    if (err instanceof TypeError || err.name === 'AbortError') return { error: timedOut ? 'timeout' : 'network' };
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    w.controller = null;
   }
 }
+
+function admGranted(w, body) {
+  const base = body && typeof body.sessionId === 'string' ? sessionBaseFrom(body) : null;
+  if (!body || typeof body.sessionId !== 'string') { admFailed('Failed to create session'); return; }
+  if (base === null) { admFailed('The server named an unknown session address'); return; }
+  sessionApiBase = base;
+  sessionId = body.sessionId;
+  ADM.seatWasScarce = w.s.seatCause;
+  const waited = w.s.start !== null && performance.now() - w.startedAt >= ADM_SEAT_FOUND_MS;
+  if (waited && ADM.pending === 'run') {
+    ADM.seatCard = true;
+    ADM.seatJustGranted = true;
+    setStatus('Seat found. Running your query…', 'ready');
+  } else {
+    setStatus(waited ? 'Seat found. Session ready.' : 'Session ready', 'ready');
+  }
+  setStateBadge('ready', 'ready');
+  const el = document.getElementById('status-session');
+  if (el) el.innerHTML = `${iconSvg('dot', 9)} session ${escapeHtml(sessionId.substring(0, 8))}`;
+  ADM.wait = null;
+  renderActiveView();
+}
+
+// Today's error path: the create failed for a reason retrying will not fix.
+function admFailed(message) {
+  ADM.wait = null;
+  ADM.pending = 'none';
+  setStatus('Error: ' + message, 'error');
+  setStateBadge('error', 'error');
+  renderActiveView();
+}
+
+function admGiveUp(w, variant, retryAfterS) {
+  const hadFocus = document.activeElement === runButton();
+  ADM.gaveUp = { variant, retryAfterS, pending: ADM.pending };
+  ADM.pending = 'none';
+  ADM.wait = null;
+  if (variant === 'wake') { setStatus('The Flink cluster did not wake up. Press Run to try again.', 'error'); setStateBadge('error', 'error'); }
+  else if (variant === 'rate') { setStatus(`Too many requests. Try again in ${Admission.waitText(retryAfterS)}.`, 'stopped'); setStateBadge('stopped', 'rate limited'); }
+  else { setStatus('No seat freed up. Press Run to try again.', 'stopped'); setStateBadge('stopped', 'no seat'); }
+  syncRunButton();
+  renderActiveView();
+  // Focus was on Cancel, which is Run again now: the action the user wants next is Try again.
+  if (hadFocus) document.querySelector('#results-container [data-adm-retry]')?.focus();
+}
+
+// Cancel, or "Stop trying": stop the timer, abort the try in flight, forget the pending action.
+// The editors and the results stay as they are.
+function cancelAdmission() {
+  const w = ADM.wait;
+  if (!w) return;
+  w.cancelled = true;
+  ADM.wait = null;
+  ADM.pending = 'none';
+  if (sessionRequest) sessionRequest = null;
+  if (w.controller) w.controller.abort();
+  clearTimeout(w.sleep);
+  if (w.wakeUp) w.wakeUp();
+  setStatus('Stopped waiting. Press Run to try again.', 'ready');
+  setStateBadge('ready', 'ready');
+  syncRunButton();
+  renderActiveView();
+}
+
+// Try again keeps the pending action the last wait had: after a page-load wait it runs nothing.
+function admTryAgain() {
+  const pending = ADM.gaveUp ? ADM.gaveUp.pending : 'none';
+  ADM.gaveUp = null;
+  if (pending === 'run') runQuery();
+  else if (pending === 'build') buildSchemaFromButton();
+  else ensureSession(); // no warm-up: the wait that gave up showed seats are scarce
+  runButton().focus();
+}
+
+// What the results area shows for a wait: before any answer, nothing on a warm SPA load, Waking otherwise.
+function admShown(w) {
+  if (w.s.state) return w.s.state;
+  return EMBED || ADM.pending !== 'none' || w.slow ? 'waking' : null;
+}
+
+// The one sentence the status live region says for the wait's current state, and its dot.
+function admSentence(w, shown) {
+  if (shown === 'waking') return [w.escalated ? 'Still waking up the Flink cluster…' : 'Waking up the Flink cluster…', 'compiling', 'waking'];
+  if (shown === 'full') return [ADM.pending === 'none' ? 'Every seat is taken. Trying again by itself.' : 'Every seat is taken. Waiting for one…', 'waiting', 'waiting'];
+  if (shown === 'rate') return ['Too many requests. Retrying by itself…', 'waiting', 'waiting'];
+  return null;
+}
+
+// Re-reads the wait: announces a new sentence (never a ticking number), redraws the card when its
+// copy changed, and turns Run into Cancel once the wait is real (an answer, or a slow first try).
+function admUpdate(w) {
+  if (ADM.wait !== w) return;
+  const shown = admShown(w);
+  const said = admSentence(w, shown);
+  if (said && said[0] !== w.stateSaid) {
+    w.stateSaid = said[0];
+    w.saidAt = performance.now();
+    setStatus(said[0], said[1]);
+    setStateBadge('waiting', said[2]);
+  }
+  const key = [shown, ADM.pending, w.escalated].join('|');
+  if (key !== w.cardKey || !document.querySelector('#results-container .adm')) { w.cardKey = key; renderActiveView(); }
+  syncRunButton();
+}
+
+function admTick(w) {
+  if (ADM.wait !== w) return;
+  const now = performance.now();
+  if (!w.escalated && admShown(w) === 'waking' && now - w.startedAt >= ADM_WAKE_SLOW_MS) { w.escalated = true; admUpdate(w); }
+  else if ((w.s.state === 'full' || w.s.state === 'rate') && now - w.saidAt >= ADM_REMINDER_MS) {
+    // The reminder is not a state: the next retry with the same answer stays silent.
+    w.saidAt = now;
+    setStatus('Still waiting for a seat.', 'waiting');
+  }
+  admRefresh(w);
+}
+
+function admCountdown(w) {
+  if (w.trying) return 'Trying now…';
+  return `Next try in <b>${Math.max(1, Math.ceil((w.nextAt - performance.now()) / 1000))} s</b>`;
+}
+function admMeta(w) {
+  const from = w.s.start === null ? w.startedAt : w.s.start;
+  return `Waiting ${Admission.clock(performance.now() - from)} · stops after ${Admission.clock(w.s.sawCode ? ADM_BUDGET_MS : ADM_WAKE_BUDGET_MS)}`;
+}
+function admBar(w) {
+  const elapsed = Math.max(0, w.delayMs - (w.nextAt - performance.now()));
+  return `<i style="--adm-dur:${(w.delayMs / 1000).toFixed(2)}s;animation-delay:-${(elapsed / 1000).toFixed(2)}s"></i>`;
+}
+
+// Updates only the ticking text (and, per try, the bar): a redraw would restart the bar and drop
+// focus from "Stop trying".
+function admRefresh(w, newTry = false) {
+  if (ADM.wait !== w) return;
+  const body = document.getElementById('results-container');
+  const next = body && body.querySelector('.adm-next-txt');
+  if (next) next.innerHTML = admCountdown(w);
+  const meta = body && body.querySelector('.adm-meta');
+  if (meta) meta.textContent = admMeta(w);
+  const bar = body && body.querySelector('.adm-bar');
+  if (bar && newTry) bar.innerHTML = admBar(w);
+}
+
+// The waiting card for the results area, or null when there is none to show.
+function admissionCard() {
+  const w = ADM.wait;
+  const shown = w ? admShown(w) : null;
+  const embedOrSpa = (spa, embed) => (EMBED ? embed : spa);
+  const card = (cls, icon, label, hint, extra = '') => `<div class="rv-empty adm ${cls}" role="group" aria-labelledby="adm-label">`
+    + `<div class="rv-empty-ic">${iconSvg(icon, EMBED ? 22 : 26)}</div><p class="rv-empty-label" id="adm-label">${escapeHtml(label)}</p>`
+    + `<span class="rv-empty-hint">${escapeHtml(hint)}</span>${extra}</div>`;
+  if (w && shown === 'waking') {
+    const hint = w.escalated ? embedOrSpa('Taking longer than usual. Still trying; your SQL stays here.', 'Taking longer than usual. Still trying.')
+      : embedOrSpa('This usually takes a few seconds. Keep writing; nothing you type is lost.', 'This usually takes a few seconds.');
+    const meta = w.escalated ? `<span class="adm-meta" aria-hidden="true">${admMeta(w)}</span>` : '';
+    return card('is-wake', 'clock', 'Waking up the Flink cluster…', hint, meta);
+  }
+  if (w && (shown === 'full' || shown === 'rate')) {
+    // The hint names what is pending: a query (Run), the schema (Build Schema, SPA only) or nothing yet.
+    const wifi = 'Many requests came from your network at once (a shared Wi-Fi does that).';
+    const hint = shown === 'rate'
+      ? ADM.pending === 'none' ? `${wifi} We keep trying; press Run and it starts as soon as we get in.`
+        : ADM.pending === 'build' ? `${wifi} Your schema builds by itself in a moment.`
+          : embedOrSpa(`${wifi} Your query runs by itself in a moment.`, 'Your network sent many requests at once. Your query runs by itself in a moment.')
+      : ADM.pending === 'none' ? 'We keep trying. Write your SQL meanwhile: press Run and it starts as soon as a seat frees up.'
+        : ADM.pending === 'build' ? 'Your schema builds by itself as soon as a seat frees up.'
+          : embedOrSpa('Your query runs by itself as soon as a seat frees up. Keep editing meanwhile.', 'Your query runs by itself when a seat frees up.');
+    const stop = ADM.pending === 'none' ? `<div class="wt-actions"><button type="button" class="btn ghost" data-adm-stop>${iconSvg('x', 14)} Stop trying</button></div>` : '';
+    return card('is-wait', 'hourglass', shown === 'rate' ? 'Too many requests' : 'Every seat is taken', hint,
+      `<div class="adm-next" aria-hidden="true"><span class="adm-next-txt">${admCountdown(w)}</span><span class="adm-bar">${admBar(w)}</span></div>`
+      + `<span class="adm-meta" aria-hidden="true">${admMeta(w)}</span>${stop}`);
+  }
+  if (!w && ADM.gaveUp && !sessionId) {
+    const g = ADM.gaveUp;
+    const retry = `<div class="wt-actions"><button type="button" class="btn outline" data-adm-retry>${iconSvg('refresh', 14)} Try again</button></div>`;
+    if (g.variant === 'wake') return card('is-stop', 'info', 'The Flink cluster did not wake up', 'Your SQL is still here. Try again in a moment.', retry);
+    if (g.variant === 'rate') {
+      return card('is-stop', 'info', 'Too many requests',
+        `Too many requests came from your network. Try again in ${Admission.waitText(g.retryAfterS)}; your SQL stays here.`, retry);
+    }
+    const tried = `We tried for ${Admission.durationText(ADM_BUDGET_MS)}. Your SQL is still here.`;
+    return card('is-stop', 'info', 'No seat freed up', embedOrSpa(`${tried} Try again now, or in a few minutes.`, tried), retry);
+  }
+  if (ADM.seatCard && !R.columns.length && !R.err) return card('is-done', 'check', 'Seat found', 'Running your query…');
+  return null;
+}
+
+// The waiting card's buttons. Focus goes to Run when the button that had it goes away.
+document.addEventListener('click', (e) => {
+  const target = e.target instanceof Element ? e.target : null;
+  if (target && target.closest('[data-adm-stop]')) { cancelAdmission(); runButton().focus(); }
+  else if (target && target.closest('[data-adm-retry]')) admTryAgain();
+});
 
 /* ============================== Warm-up ============================== */
 // Pre-warm the backend the moment the page loads: a trivial bounded query forces the lazy
@@ -383,7 +672,7 @@ async function warmUp() {
   if (!R.running) setStatus('Warming up engine…', 'compiling');
   // Resolves true only on a 2xx — so a misconfigured API_BASE / CORS / network / 5xx failure
   // doesn't get mislabelled as "Engine ready".
-  const probe = (mode) => fetch(api(`/api/sessions/${sessionId}/execute`), {
+  const probe = (mode) => fetch(sessionApi(`/api/sessions/${sessionId}/execute`), {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sql: 'SELECT 1', mode })
   }).then((r) => r.ok).catch(() => false);
@@ -431,6 +720,16 @@ function splitSqlStatements(sql) {
   return out;
 }
 
+// Build Schema with no session (SPA): wait for a seat with the build pending, as Run does. While a
+// Run or a build already waits, it does nothing: Run is the one cancel control.
+async function buildSchemaFromButton() {
+  if (!sessionId && !EMBED) {
+    if (admWaiting()) return;
+    if (!(await waitForSeat('build'))) return;
+  }
+  return buildSchema();
+}
+
 // One build at a time: a second call (the button, Ctrl+Enter, "Build Schema and run") while a
 // build runs gets the same promise. Resolves { ok, error }: ok only when every statement ran.
 let schemaBuild = null;
@@ -458,14 +757,16 @@ async function runSchemaBuild() {
   if (!sessionId) { setStatus('No active session', 'error'); return { ok: false, error: 'No active session' }; }
   const btn = document.getElementById('build-schema-btn');
   if (btn) btn.disabled = true;
-  setStatus('Building schema…', 'compiling');
+  // The embed builds the schema before the run a seat started: "Seat found. Running your query…" stays.
+  const quiet = ADM.seatJustGranted;
+  if (!quiet) setStatus('Building schema…', 'compiling');
   try {
     const schema = schemaEditor.getValue().trim();
     const statements = schema ? splitSqlStatements(schema) : [];
     // Empty input OR comments-only input both mean "nothing to run" — don't claim success.
     if (!statements.length) { setStatus('No schema to build', 'ready'); return { ok: false, error: 'The schema editor is empty' }; }
     for (const stmt of statements) {
-      const res = await fetch(api(`/api/sessions/${sessionId}/execute`), {
+      const res = await fetch(sessionApi(`/api/sessions/${sessionId}/execute`), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sql: stmt, mode: getMode() })
       });
@@ -476,7 +777,7 @@ async function runSchemaBuild() {
         return { ok: false, error, code: err.code };
       }
     }
-    setStatus('Schema built', 'ready');
+    if (!quiet) setStatus('Schema built', 'ready');
     R.plan = null; // tables changed: the cached plan may be stale
     if (activeTab === 'graph') { ensurePlan(); renderActiveView(); }
     await refreshSchemaBrowser();
@@ -493,22 +794,40 @@ async function runSchemaBuild() {
 function runButton() { return document.getElementById('run-query-btn'); }
 function setRunningUI(running) {
   R.running = running;
-  const btn = runButton();
-  btn.classList.toggle('is-running', running);
-  btn.querySelector('.run-label').textContent = running ? 'Stop' : 'Run Query';
-  btn.querySelector('[data-icon], svg')?.remove();
-  btn.insertAdjacentHTML('afterbegin', iconSvg(running ? 'stop' : 'play', 14));
+  // The run the seat started has ended or shows its first result: "Seat found" is done.
+  if (!running && ADM.seatCard) { ADM.seatCard = false; renderActiveView(); }
+  syncRunButton();
   document.getElementById('res-run').style.display = running ? '' : 'none';
   if (activeTab === 'graph') renderActiveView();
+}
+
+// Run Query, Stop while a query runs, or Cancel while a Run or Build Schema waits for a seat (once
+// the wait is real: an answer came, or the first try is slow). It stays enabled and focusable: a
+// disabled button drops keyboard focus, and Cancel must be reachable. While Run Query ignores a
+// press (a wait not yet real, the embed's schema build after the seat) it says so with
+// aria-disabled.
+function syncRunButton() {
+  const btn = runButton();
+  if (!btn) return;
+  const w = ADM.wait;
+  const mode = R.running ? 'stop' : w && ADM.pending !== 'none' && (w.s.state || w.slow) ? 'cancel' : 'run';
+  if (mode === 'run' && (admWaiting() || (EMBED && embedStarting))) btn.setAttribute('aria-disabled', 'true');
+  else btn.removeAttribute('aria-disabled');
+  if (btn.dataset.mode === mode) return;
+  btn.dataset.mode = mode;
+  btn.classList.toggle('is-running', mode === 'stop');
+  btn.classList.toggle('is-waiting', mode === 'cancel');
+  btn.querySelector('.run-label').textContent = { stop: 'Stop', cancel: 'Cancel', run: 'Run Query' }[mode];
+  btn.querySelector('[data-icon], svg')?.remove();
+  btn.insertAdjacentHTML('afterbegin', iconSvg({ stop: 'stop', cancel: 'x', run: 'play' }[mode], 14));
 }
 
 /* ---- embed: the session starts on the first Run ---- */
 let embedStarting = false;      // a Run is creating the session or building the schema
 let embedSchemaBuilt = false;   // the schema editor's DDL ran in the current session
-let embedWaking = false;        // show the cold-start state in the results area
 let embedEpoch = 0;             // bumped when the link loads another fiddle: work started for the old one is dropped
 
-function resetEmbedSession() { sessionId = null; embedSchemaBuilt = false; }
+function resetEmbedSession() { sessionId = null; sessionApiBase = CONTROL_API_BASE; embedSchemaBuilt = false; }
 
 // A hash change loaded another fiddle: its schema is not in the current session, a pending
 // autorun was meant for the old link, and "Open in playground" must carry the new fragment.
@@ -525,22 +844,19 @@ function onEmbedFiddleReplaced() {
 // query can run. Never creates more than one session, whatever the number of Runs.
 async function embedPrepare() {
   embedStarting = true;
+  syncRunButton();
   const epoch = embedEpoch;
   const replaced = () => {
     if (epoch === embedEpoch) return false;
     setStatus('The fiddle changed. Press Run.', 'ready');
     return true;
   };
-  const btn = runButton();
-  btn.disabled = true;
   try {
     if (!sessionId) {
-      embedWaking = true;
-      resetResults(); R.err = null; renderActiveView();
-      await ensureSession();
-      embedWaking = false;
+      resetResults(); R.err = null;
+      const seated = await waitForSeat('run');
       if (replaced()) { renderActiveView(); return false; }
-      if (!sessionId) { renderActiveView(); return false; }
+      if (!seated) { renderActiveView(); return false; }
     }
     // A fiddle with no schema (SELECT 1) has nothing to build.
     if (!embedSchemaBuilt && !splitSqlStatements(schemaEditor.getValue().trim()).length) embedSchemaBuilt = true;
@@ -558,23 +874,30 @@ async function embedPrepare() {
     }
     return true;
   } finally {
-    embedWaking = false;
     embedStarting = false;
-    btn.disabled = false;
+    syncRunButton();
   }
 }
 
 async function runQuery() {
   if (R.running) { if (activeStreamController) activeStreamController.abort(); stopTimeline(); return; }
+  // While a Run waits for a seat the button is Cancel; before the wait is real a press does nothing.
+  if (admWaiting()) { if (runButton().dataset.mode === 'cancel') cancelAdmission(); return; }
   if (EMBED) {
-    if (embedStarting) return; // a second Run while the first waits for the cluster
+    if (embedStarting) return; // a second Run while the first builds the schema
     const query = queryEditor.getValue().trim();
     if (!query) { setStatus('No query to execute', 'ready'); return; }
-    if (!(await embedPrepare())) return;
+    if (!(await embedPrepare())) { dropSeatGrant(); return; }
+  } else if (!sessionId) {
+    // No session yet (the load-time wait, or it ended): wait for a seat, then run what the editor
+    // holds at that moment. A phone shows the results view at once, where the waiting card is.
+    if (!queryEditor.getValue().trim()) { setStatus('No query to execute', 'ready'); return; }
+    if (isPhoneLayout()) setPhoneView('results');
+    if (!(await waitForSeat('run'))) return;
   }
-  if (!sessionId) { setStatus('No active session', 'error'); return; }
+  if (!sessionId) { dropSeatGrant(); setStatus('No active session', 'error'); return; }
   const query = queryEditor.getValue().trim();
-  if (!query) { setStatus('No query to execute', 'ready'); return; }
+  if (!query) { dropSeatGrant(); setStatus('No query to execute', 'ready'); return; }
   resetResults();
   R.ranKey = planKey(getMode(), query);
   R.ranQuery = query;
@@ -588,12 +911,25 @@ async function runQuery() {
   else await runBatchQuery(query);
 }
 
+// A seat was granted for a Run that will not run after all (the embed's schema failed, the editor was
+// emptied, the fiddle changed): drop "Seat found", so the next Run shows its own statuses.
+function dropSeatGrant() {
+  if (!ADM.seatCard && !ADM.seatJustGranted) return;
+  ADM.seatCard = false;
+  ADM.seatJustGranted = false;
+  renderActiveView();
+}
+
+// True once, for the run a seat just started: its "Seat found. Running your query…" stands in for
+// the first "Compiling plan…".
+function consumeSeatGrant() { const granted = ADM.seatJustGranted; ADM.seatJustGranted = false; return granted; }
+
 async function runBatchQuery(query) {
-  setStatus('Compiling plan…', 'compiling');
+  if (!consumeSeatGrant()) setStatus('Compiling plan…', 'compiling');
   setRunningUI(true);
   setStateBadge('running', 'live');
   try {
-    const res = await fetch(api(`/api/sessions/${sessionId}/execute`), {
+    const res = await fetch(sessionApi(`/api/sessions/${sessionId}/execute`), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sql: query, mode: 'BATCH' })
     });
@@ -617,14 +953,14 @@ async function runBatchQuery(query) {
 }
 
 async function runStreamingQuery(query) {
-  setStatus('Compiling plan…', 'compiling');
+  if (!consumeSeatGrant()) setStatus('Compiling plan…', 'compiling');
   setRunningUI(true);
   setStateBadge('running', 'live');
   activeStreamController = new AbortController();
   startThroughput();
   let firstRow = true;
   try {
-    const res = await fetch(api(`/api/sessions/${sessionId}/execute/stream`), {
+    const res = await fetch(sessionApi(`/api/sessions/${sessionId}/execute/stream`), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sql: query, mode: 'STREAMING' }),
       signal: activeStreamController.signal
@@ -742,7 +1078,7 @@ async function fetchPlan(query, mode) {
   if (activeTab === 'graph') renderActiveView();
   let next;
   try {
-    const res = await fetch(api(`/api/sessions/${sessionId}/explain`), {
+    const res = await fetch(sessionApi(`/api/sessions/${sessionId}/explain`), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sql: query, mode })
     });
@@ -929,13 +1265,31 @@ function fmtVal(v) {
 
 const OP_META = { '+I': { cls: 'op-i', label: 'INSERT' }, '+U': { cls: 'op-uu', label: 'UPDATE' }, '-U': { cls: 'op-du', label: 'RETRACT' }, '-D': { cls: 'op-d', label: 'DELETE' } };
 
+// A redraw replaces the waiting card and its buttons. Focus that was in the card goes to the same
+// button in the new card, else to Try again once the wait gave up, else to Run: never to the page
+// (docs/design/admission-ux.md section 4). Focus anywhere else is left alone.
 function renderActiveView() {
+  const active = document.activeElement;
+  const inCard = active instanceof Element && !!active.closest('#results-container .adm');
+  const same = inCard && ['[data-adm-stop]', '[data-adm-retry]'].find((sel) => active.matches(sel));
+  drawActiveView();
+  if (!inCard || document.activeElement === active) return;
+  const body = document.getElementById('results-container');
+  const target = (same && body.querySelector(`.adm ${same}`))
+    || (ADM.gaveUp && !ADM.wait && body.querySelector('.adm [data-adm-retry]')) || runButton();
+  if (target) target.focus();
+}
+
+function drawActiveView() {
   updatePhoneResultCount();
   const body = document.getElementById('results-container');
   if (!body) return;
-  if (embedWaking) {
-    body.innerHTML = emptyState('clock', 'Waking up the Flink cluster…', 'The first run after a quiet spell takes up to half a minute.');
-    body.setAttribute('aria-busy', 'true');
+  const waiting = admissionCard();
+  if (waiting) {
+    body.innerHTML = waiting;
+    if (ADM.wait && admShown(ADM.wait) === 'waking') body.setAttribute('aria-busy', 'true');
+    else body.removeAttribute('aria-busy');
+    releaseResultsBar();
     return;
   }
   body.removeAttribute('aria-busy');
@@ -1400,7 +1754,7 @@ async function startTimeline(query) {
   if (activeTab === 'timeline') renderActiveView();
   const fail = (error, code, info = null) => { if (TL.controller === controller) Object.assign(TL, { status: 'error', error, code, info, controller: null }); };
   try {
-    const res = await fetch(api(`/api/sessions/${sessionId}/timeline/stream`), {
+    const res = await fetch(sessionApi(`/api/sessions/${sessionId}/timeline/stream`), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sql: query, mode: 'STREAMING' }), signal: controller.signal
     });
@@ -1559,7 +1913,7 @@ let confirmingDrop = null;    // table name whose drop confirm is open
 async function refreshSchemaBrowser() {
   if (!sessionId) return;
   try {
-    const res = await fetch(api(`/api/sessions/${sessionId}/tables`));
+    const res = await fetch(sessionApi(`/api/sessions/${sessionId}/tables`));
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     schemaTables = data.tables || [];
@@ -1621,7 +1975,7 @@ async function dropTable(name) {
   if (card) card.classList.add('is-dropping');
   await new Promise((r) => setTimeout(r, 320));
   try {
-    const res = await fetch(api(`/api/sessions/${sessionId}/execute`), {
+    const res = await fetch(sessionApi(`/api/sessions/${sessionId}/execute`), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sql: 'DROP TEMPORARY TABLE IF EXISTS `' + name + '`', mode: getMode() })
     });
@@ -1995,11 +2349,13 @@ document.addEventListener('DOMContentLoaded', () => {
   populateExamples();
   // The full app opens a session at once and warms the engine. An embed waits for the first Run,
   // so a page with five embeds opens no session, and none touches the backend, until someone runs one.
-  if (!EMBED) { createSession().then(warmUp); loadBuildInfo(); }
+  // warmUp() runs two probe queries: after a seat that was scarce (a full or rate-limited wait) it is
+  // skipped, so the fresh session does not hold the cluster busier while others wait.
+  if (!EMBED) { ensureSession().then(() => { if (sessionId && !ADM.seatWasScarce) warmUp(); }); loadBuildInfo(); }
   initMaximize();
   renderActiveView();
 
-  on('build-schema-btn', 'click', buildSchema);
+  on('build-schema-btn', 'click', buildSchemaFromButton);
   on('run-query-btn', 'click', runQuery);
   on('share-btn', 'click', toggleShareMenu);
   on('tweaks-btn', 'click', toggleTweaks);
