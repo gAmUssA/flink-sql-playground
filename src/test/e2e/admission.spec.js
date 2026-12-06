@@ -161,7 +161,8 @@ function controlCreates(page, decide) {
  * Page-side records, set up before the app runs:
  *   window.__status  each new text the status line shows, in order;
  *   window.__writes  every write to the status line, as [page clock ms, text];
- *   window.__creates the creates the page sent.
+ *   window.__creates the creates the page sent;
+ *   window.__createHeaders the creates whose response headers arrived.
  * Pins the client's jitter to 0, so a delay is exactly Retry-After (or the default).
  */
 function instrument(page, budgetMs) {
@@ -171,11 +172,15 @@ function instrument(page, budgetMs) {
     window.__status = [];
     window.__writes = [];
     window.__creates = 0;
+    window.__createHeaders = 0;
     const realFetch = window.fetch;
     window.fetch = function (input, init) {
       const url = String(input instanceof Request ? input.url : input);
-      if (init && init.method === 'POST' && /\/api\/sessions(\?|$)/.test(url)) window.__creates++;
-      return realFetch.apply(this, arguments);
+      const create = init && init.method === 'POST' && /\/api\/sessions(\?|$)/.test(url);
+      if (create) window.__creates++;
+      const answer = realFetch.apply(this, arguments);
+      if (create) answer.then(() => { window.__createHeaders++; }, () => {});
+      return answer;
     };
     document.addEventListener('DOMContentLoaded', () => {
       const el = document.getElementById('status-text');
@@ -205,9 +210,10 @@ async function advance(page, ms) {
 
 /**
  * Opens the page, its clock paused, with creates answered by `decide`. The SPA starts its wait at
- * load, the embed on Run. `before` adds routes that win over the create control.
+ * load, the embed on Run. `before` adds routes that win over the create control. `settle: false`
+ * returns before the SPA's first create is answered.
  */
-async function openWaiting(page, host, target, decide, { budgetMs, before = async () => {} } = {}) {
+async function openWaiting(page, host, target, decide, { budgetMs, before = async () => {}, settle = true } = {}) {
   await page.clock.install({ time: T0 });
   await page.clock.pauseAt(T0 + 1000);
   let control;
@@ -217,7 +223,7 @@ async function openWaiting(page, host, target, decide, { budgetMs, before = asyn
     await control.routed;
     await before(p);
   });
-  if (target.name === 'SPA') await answered(page);
+  if (settle && target.name === 'SPA') await answered(page);
   return { ...opened, times: control.times };
 }
 
@@ -465,3 +471,89 @@ test('a seat granted to a Run that does not run leaves no "Seat found" behind', 
   expect(await statusLog(page)).toContain('Compiling plan…');
   await expect(card(page)).toHaveCount(0);
 });
+
+/* ---------------- A create whose body never finishes (Codex review, finding 1) ---------------- */
+// A real socket: the server sends the 201 head and the start of the body, then stalls. route.fulfill
+// cannot do that, and route.continue does not redirect a request to another origin, so these tests
+// serve the page from a server of their own, like the backend: the page's files, and a POST
+// /api/sessions that stalls. The stub still answers every other API call.
+
+const http = require('node:http');
+const RESOURCES = path.join(__dirname, '../../main/resources/META-INF/resources');
+
+/** The page's files, and 201 headers plus half a body, never the end, for every POST /api/sessions. */
+async function stallingBackend() {
+  const files = createServer(RESOURCES).listeners('request')[0];
+  const sockets = new Set();
+  let heads = 0;
+  const server = http.createServer((req, res) => {
+    if (req.method !== 'POST' || !req.url.startsWith('/api/sessions')) { files(req, res); return; }
+    res.writeHead(201, { 'Content-Type': 'application/json' });
+    res.write('{"sessionId":"never-');
+    heads++;
+  });
+  server.on('connection', (s) => { sockets.add(s); s.on('close', () => sockets.delete(s)); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  return {
+    host: { name: 'stalling backend', origin: () => origin, api: () => origin, setup: async () => {} },
+    heads: () => heads,
+    close: () => { for (const s of sockets) s.destroy(); return new Promise((resolve) => server.close(resolve)); },
+  };
+}
+
+for (const target of PAGES_UNDER_TEST) {
+  test(`${target.name}: a 201 whose body times out is retried, and the pending Run runs once`, async ({ page }) => {
+    const stall = await stallingBackend();
+    try {
+      const host = stall.host;
+      let stalled = false;
+      await openWaiting(page, host, target, () => 'ok', {
+        settle: false,
+        // The first create goes to the stalling server; later ones get the stub's 201.
+        before: (p) => p.route(isCreate, (route) => {
+          if (route.request().method() !== 'POST' || stalled) return route.fallback();
+          stalled = true;
+          return route.continue();
+        }),
+      });
+      const query = await page.evaluate(() => queryEditor.getValue().trim());
+      const runs = [];
+      page.on('request', (r) => {
+        if (/\/execute(\/stream)?$/.test(r.url()) && JSON.parse(r.postData() || '{}').sql.trim() === query) runs.push(r.url());
+      });
+      // The SPA's load-time create is the stalled one, and Run joins its wait. The embed's comes from Run.
+      await page.locator('#run-query-btn').click();
+      await expect.poll(() => page.evaluate(() => window.__createHeaders)).toBe(1);
+      expect(stall.heads()).toBe(1);
+      // The 10 s attempt timer aborts the body read: a miss to retry, not a failed create.
+      await page.clock.runFor(10000);
+      await answered(page);
+      await expect(page.locator('#status-text')).not.toHaveText(/Error|Failed/);
+      await expect(card(page)).toContainText('Waking up the Flink cluster');
+      // The pause after a network miss, then a create that succeeds.
+      await advance(page, 5000);
+      expect(await creates(page)).toBe(2);
+      await page.clock.resume();
+      await expect(page.locator('.rv-table tbody tr')).toHaveCount(5);
+      expect(runs).toHaveLength(1);
+    } finally {
+      await stall.close();
+    }
+  });
+
+  for (const host of HOSTS) {
+    test(`${target.name} on ${host.name}: a complete 201 body that is not JSON still fails the create`, async ({ page }) => {
+      await stubApi(page);
+      await host.setup(page);
+      await page.route(isCreate, (route) => (route.request().method() === 'POST'
+        ? route.fulfill({ status: 201, contentType: 'application/json', headers: CORS, body: '{"sessionId": oops' })
+        : route.fallback()));
+      await page.goto(host.origin() + target.path);
+      await expect(page.locator('.cm-editor')).toHaveCount(2);
+      if (target.name === 'embed') await page.locator('#run-query-btn').click();
+      await expect(page.locator('#status-text')).toHaveText('Error: Failed to create session');
+      await expect(card(page)).toHaveCount(0);
+    });
+  }
+}

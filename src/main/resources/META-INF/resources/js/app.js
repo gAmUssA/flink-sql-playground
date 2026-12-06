@@ -437,7 +437,8 @@ async function admit() {
 }
 
 // One create. Resolves { status, code, retryAfterS, body, message } for an HTTP answer, or { error }
-// when fetch failed (network error, a CORS-less 502), the try timed out, or Cancel aborted it.
+// when fetch or the body read failed (network error, a CORS-less 502), the try timed out, or Cancel
+// aborted it.
 async function admAttempt(w) {
   const controller = new AbortController();
   w.controller = controller;
@@ -446,7 +447,12 @@ async function admAttempt(w) {
   try {
     // placement=remote: this client can use a session on another worker (ADR 0011).
     const res = await fetch(api('/api/sessions?placement=remote'), { method: 'POST', signal: controller.signal });
-    const body = await res.json().catch(() => null);
+    // Reading the body can fail like the request: a time-out or Cancel aborts it, a dropped
+    // connection breaks it. Those reach the catch below as a miss. Only a complete body that is not
+    // JSON reads as no body.
+    const text = await res.text();
+    let body = null;
+    try { body = JSON.parse(text); } catch (err) { if (!(err instanceof SyntaxError)) throw err; }
     const code = body && typeof body.code === 'string' ? body.code : null;
     return { status: res.status, code, retryAfterS: Admission.parseRetryAfter(res.headers.get('Retry-After')), body,
       message: body && typeof body.error === 'string' ? body.error : null };

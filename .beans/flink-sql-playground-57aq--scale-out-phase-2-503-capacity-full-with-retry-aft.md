@@ -5,7 +5,7 @@ status: in-progress
 type: task
 priority: normal
 created_at: 2026-12-06T06:42:19Z
-updated_at: 2026-12-06T09:42:59Z
+updated_at: 2026-12-06T09:46:07Z
 parent: flink-sql-playground-yz6o
 ---
 
@@ -48,7 +48,7 @@ Old = a page loaded before phase 2 (never sends placement=remote); new = phase 2
 ## Review round 2 (Codex code review, UI design QA of acbabb3)
 
 - [x] Codex 2: admission browser tests on a paused page clock, each state held while asserted
-- [ ] Codex 1: a create whose 201 body read fails (abort, network) retries; invalid complete JSON still fails
+- [x] Codex 1: a create whose 201 body read fails (abort, network) retries; invalid complete JSON still fails
 - [ ] B1: one "Still waiting for a seat." a minute, no repeated state sentence after it
 - [ ] B2: focus in the card follows the wait's end (seat: Run; give-up: Try again) and a Full to Rate limited redraw
 - [ ] B3: the embed keeps focus on Try again after a give-up
