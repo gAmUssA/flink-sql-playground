@@ -404,7 +404,9 @@ svg { display: block; }
 .results-body { container-type: size; }
 @container (max-height: 210px) { .adm .rv-empty-ic, .adm .adm-meta { display: none; } .adm { gap: 6px; padding-block: 10px; } }
 @media (prefers-reduced-motion: reduce) {
-  .st-waiting .tb-status-dot, .st-compiling .tb-status-dot, .adm .rv-empty-ic { animation: none; }
+  /* As specific as the rules that start the icon tile's motion (.adm.is-wait .rv-empty-ic …), or they win. */
+  .st-waiting .tb-status-dot, .st-compiling .tb-status-dot,
+  .adm.is-wait .rv-empty-ic, .adm.is-wake .rv-empty-ic, .adm.is-done .rv-empty-ic { animation: none; }
   .adm-bar { display: none; } /* the text countdown stays; it changes text, it does not move */
 }
 @media (pointer: coarse) { .adm .wt-actions .btn { min-height: 44px; } }

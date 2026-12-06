@@ -643,3 +643,38 @@ for (const target of PAGES_UNDER_TEST) {
     expect(await focusedName(page)).toBe('Try again');
   });
 }
+
+// B4: prefers-reduced-motion stills the icon tile in every state.
+for (const target of PAGES_UNDER_TEST) {
+  const host = HOSTS[0];
+
+  test(`${target.name}: under reduced motion the icon tile is still in every state`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    const first = deferred();
+    let hold;
+    await openWaiting(page, host, target, (n) => (n === 1 ? first.promise : n === 2 ? { ...RATE, retryAfter: 1 } : 'ok'), {
+      settle: false, before: async (p) => { hold = holdRuns(p); await hold.routed; },
+    });
+    await page.evaluate(() => queryEditor.setValue('-- hold\nSELECT * FROM orders'));
+    const icon = () => page.evaluate(() => {
+      const el = document.querySelector('#results-container .adm .rv-empty-ic');
+      return el && getComputedStyle(el).animationName;
+    });
+    // Waking: the first create is still out.
+    await page.locator('#run-query-btn').click();
+    await expect(card(page)).toContainText('Waking up the Flink cluster');
+    expect(await icon(), 'waking').toBe('none');
+    first.resolve({ ...FULL, retryAfter: 1 });
+    await answered(page);
+    await expect(card(page)).toContainText('Every seat is taken');
+    expect(await icon(), 'full').toBe('none');
+    await advance(page, 1000);
+    await expect(card(page)).toContainText('Too many requests');
+    expect(await icon(), 'rate limited').toBe('none');
+    await advance(page, 1000);
+    await advance(page, 1000); // the third try gets the seat, more than 2 s after the first answer
+    await expect(card(page)).toContainText('Seat found');
+    expect(await icon(), 'seat found').toBe('none');
+    hold.release();
+  });
+}
