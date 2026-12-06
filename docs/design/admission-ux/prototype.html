@@ -203,11 +203,11 @@ const ACCENTS = ['#8b5cf6', '#a78bfa', '#3b82f6', '#22d3ee', '#10b981', '#ec4899
 /* Every state, with its copy per surface. `status` is the one sentence the status live region
    says on entering the state. `run` is what the Run button shows. */
 const STATES = [
-  { id: 'waking', name: '1 Waking', kind: 'wake', ic: 'clock', run: 'cancel', st: 'compiling', sb: 'waking',
+  { id: 'waking', name: '1 Waking (SPA: page load, no Run yet)', kind: 'wake', ic: 'clock', run: { spa: 'run', embed: 'cancel' }, st: 'compiling', sb: 'waking',
     status: 'Waking up the Flink cluster…',
     label: 'Waking up the Flink cluster…',
     hint: { spa: 'This usually takes a few seconds. Keep writing; nothing you type is lost.', embed: 'This usually takes a few seconds.' } },
-  { id: 'waking-long', name: '1b Waking, past 15 s', kind: 'wake', ic: 'clock', run: 'cancel', st: 'compiling', sb: 'waking',
+  { id: 'waking-long', name: '1b Waking past 15 s (Run pressed)', kind: 'wake', ic: 'clock', run: 'cancel', st: 'compiling', sb: 'waking',
     status: 'Still waking up the Flink cluster…',
     label: 'Waking up the Flink cluster…',
     hint: { spa: 'Taking longer than usual. Still trying; your SQL stays here.', embed: 'Taking longer than usual. Still trying.' },
@@ -268,10 +268,11 @@ function card(s, surface, frozen) {
     ${next}${meta}${action}</div>`;
 }
 
-function runBtn(s, small) {
+function runBtn(s, small, surface) {
   const sm = small ? ' sm' : '';
-  if (s.run === 'cancel') return `<button class="btn run is-waiting${sm}" data-measure="Run as Cancel">${icon('x', 14)} <span>Cancel</span></button>`;
-  if (s.run === 'stop') return `<button class="btn run is-running${sm}">${icon('stop', 14)} <span>Stop</span></button>`;
+  const run = typeof s.run === 'object' ? s.run[surface] : s.run;
+  if (run === 'cancel') return `<button class="btn run is-waiting${sm}" data-measure="Run as Cancel">${icon('x', 14)} <span>Cancel</span></button>`;
+  if (run === 'stop') return `<button class="btn run is-running${sm}">${icon('stop', 14)} <span>Stop</span></button>`;
   return `<button class="btn run${sm}">${icon('play', 14)} <span>Run Query</span></button>`;
 }
 
@@ -287,7 +288,7 @@ function spaFrame(s, frozen) {
   return `<div class="frame f-spa">
     <div class="toolbar">
       <button class="btn outline">${icon('plus', 15)} Build Schema</button>
-      ${runBtn(s)}
+      ${runBtn(s, false, 'spa')}
       <div class="tb-sep"></div>
       <div class="segmented"><span class="is-on">Streaming</span><span>Batch</span></div>
       <div class="tb-spacer"></div>
@@ -308,7 +309,7 @@ function spaFrame(s, frozen) {
 function embedFrame(s, frozen, narrow) {
   return `<div class="frame f-embed embed-app${narrow ? ' is-narrow' : ''}">
     <div class="embed-bar">
-      ${runBtn(s, true)}
+      ${runBtn(s, true, 'embed')}
       <button class="btn outline sm">${icon('db', 14)} Schema</button>
       <span class="embed-mode">Streaming</span>
       <div class="tb-spacer"></div>
@@ -334,7 +335,9 @@ function render() {
   const surface = SHEET ? (q.get('surface') || 'spa') : $('p-surface').value;
   const all = SHEET || $('p-all').checked;
   applyTheme(theme, accent);
-  const list = STATES.filter((s) => (all || s.id === $('p-state').value) && !(surface === 'embed' && s.spaOnly));
+  // The embed has no page-load wait: its "no Run yet" state falls back to Full with Run pressed.
+  const picked = surface === 'embed' && $('p-state') && $('p-state').value === 'full-load' ? 'full' : ($('p-state') ? $('p-state').value : '');
+  const list = STATES.filter((s) => (all || s.id === picked) && !(surface === 'embed' && s.spaOnly));
   const html = list.map((s) => `<div class="cell"><div class="cell-cap"><b>${s.name}</b> · ${surface} · ${theme}</div>${surface === 'spa' ? spaFrame(s, SHEET) : embedFrame(s, SHEET, false)}<div class="cell-cap">announced: “${s.status}”</div></div>`);
   if (surface === 'embed' && all) {
     const full = STATES.find((s) => s.id === 'full');

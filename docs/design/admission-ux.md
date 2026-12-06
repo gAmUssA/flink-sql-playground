@@ -41,6 +41,10 @@ Rules for the delay, one place in the code:
 - **One budget per wait: 180 s from the first answer that was not a success.** Waking and full share it.
   The countdown never runs past the budget: the last try is moved to the budget's end. With less than
   1 s left, the event is `budgetExhausted`.
+- **Waking alone stops sooner: 90 s.** If no answer in the wait carried a JSON code (only network
+  errors, time-outs and code-less 5xx) for 90 s, the event is `budgetExhausted` with the "did not wake"
+  copy. A backend that is unreachable (offline laptop, wrong `API_BASE`) must not read "Waking up…" for
+  three minutes; 90 s is a little more than today's embed loop (about 80 s) and far above a real wake (≤ 5 s).
 - A `rateLimited` whose `Retry-After` is longer than the budget left raises `budgetExhausted` at once
   (with the rate-limit copy, section 3.4): waiting a known 20 minutes in front of the user is not honest.
 - In Full or Rate limited, a `networkWhileWaking` answer keeps the current state and its copy (the
@@ -178,7 +182,9 @@ Build Schema (SPA) behaves like Run while waiting: it sets `pending = build`, an
 - Icon `info`, colour `--text-2`, no red: nobody did anything wrong. Status dot grey (no `st-*`
   colour, add `.st-stopped` as the default dot) for "no seat"; the "did not wake" variant keeps today's
   `st-error`. Badge "no seat" / "error".
-- Try again and Run do the same thing: a new wait with a fresh 180 s budget and `pending = run`.
+- Try again starts a new wait with a fresh budget and **keeps the `pending` the last wait had**: after a
+  page-load wait in the SPA (`pending = none`) it does not run a query nobody asked for. Run starts a new
+  wait with `pending = run`.
 
 ### 3.4 Rate limited (`429 RATE_LIMITED`, ADR 0010)
 
@@ -227,7 +233,7 @@ Back to Idle: the normal empty state, status "Stopped waiting. Press Run to try 
 - `setStatus()` is called **once on entering a state**, with the sentence from section 3, and never
   with a number that ticks. No countdown, no elapsed time ever goes into `#status-text`.
 - Reminders: in Waking after 15 s ("Still waking up the Flink cluster…"), and in Full or Rate limited
-  once per 60 s ("Still waiting for a seat. Your query is kept."). At most one announcement a minute.
+  once per 60 s ("Still waiting for a seat."). At most one announcement a minute.
 - The countdown chip and the meta line are `aria-hidden="true"`. They update every second for sighted
   users only.
 - A retry that comes back with the same state announces nothing.
@@ -296,7 +302,7 @@ restart the bar animation and lose focus on "Stop trying".
 
 Every new text/background pair, measured as rendered by `measureContrast()` from
 `src/test/e2e/contrast.js` on the prototype, the lowest ratio over both surfaces, every state and all six
-accent swatches (1674 measurements):
+accent swatches (1656 measurements):
 
 | Text (token on background) | cobalt | nebula | carbon |
 |---|---|---|---|
@@ -325,7 +331,9 @@ what is on screen. Rerun: `node docs/design/admission-ux/capture.mjs` (exits 1 u
 | `app.js` SPA non-2xx at load | Failed to create session | the matching state |
 | Kept as is, asserted by `embed.spec.js` | Waking up the Flink cluster… ; The Flink cluster did not wake up. Press Run to try again. | unchanged |
 
-`embed.spec.js` (lines 176–208, 379–387) keeps passing on the waking strings; its "did not wake" test
+A grep of `src/test/e2e/` finds no assertion on "Session limit reached", "Failed to create session",
+"No active session" or a disabled Run button, so removing `btn.disabled` and those strings breaks no
+existing test. `embed.spec.js` (lines 176–208, 379–387) keeps passing on the waking strings; its "did not wake" test
 waits through `WAKE_ATTEMPTS × EMBED_WAKE_PAUSE_MS` today and needs a budget override
 (`window.ADMISSION_BUDGET_MS`, like `EMBED_WAKE_PAUSE_MS`) once the budget replaces the attempt count.
 New Playwright tests (bean 57aq) should assert: the status text is unchanged across countdown ticks,
