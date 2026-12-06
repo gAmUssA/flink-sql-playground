@@ -721,3 +721,47 @@ test('embed: Run is aria-disabled while the schema builds after the seat', async
   await expect(page.locator('.rv-table tbody tr')).toHaveCount(5);
   await expect(run).not.toHaveAttribute('aria-disabled', /.*/);
 });
+
+// Advisories folded in: the card names what is pending, the pill's tooltip, the rate give-up badge,
+// and the hint in a very short pane.
+const hint = (page) => card(page).locator('.rv-empty-hint');
+
+test('SPA: with Build Schema pending, the Full card says the schema builds by itself', async ({ page }) => {
+  await openWaiting(page, HOSTS[0], PAGES_UNDER_TEST[0], () => ({ ...FULL, retryAfter: 1 }));
+  await expect(hint(page)).toHaveText('We keep trying. Write your SQL meanwhile: press Run and it starts as soon as a seat frees up.');
+  await page.locator('#build-schema-btn').click();
+  await expect(hint(page)).toHaveText('Your schema builds by itself as soon as a seat frees up.');
+  await expect(runLabel(page)).toHaveText('Cancel');
+});
+
+test('SPA: Rate limited at load promises no query, and with Build Schema pending names the schema', async ({ page }) => {
+  await openWaiting(page, HOSTS[0], PAGES_UNDER_TEST[0], () => ({ ...RATE, retryAfter: 1 }));
+  await expect(hint(page)).toHaveText('Many requests came from your network at once (a shared Wi-Fi does that). We keep trying; press Run and it starts as soon as we get in.');
+  await page.locator('#build-schema-btn').click();
+  await expect(hint(page)).toHaveText('Many requests came from your network at once (a shared Wi-Fi does that). Your schema builds by itself in a moment.');
+});
+
+test('SPA: the status pill carries the whole sentence as its tooltip', async ({ page }) => {
+  await openWaiting(page, HOSTS[0], PAGES_UNDER_TEST[0], () => ({ ...FULL, retryAfter: 1 }));
+  await expect(page.locator('#tb-status')).toHaveAttribute('title', 'Every seat is taken. Trying again by itself.');
+  await pressRun(page);
+  await expect(page.locator('#tb-status')).toHaveAttribute('title', 'Every seat is taken. Waiting for one…');
+});
+
+test('SPA: a rate-limit give-up reads "rate limited" in the status bar, not "no seat"', async ({ page }) => {
+  await openWaiting(page, HOSTS[0], PAGES_UNDER_TEST[0], () => ({ ...RATE, retryAfter: 1500 }));
+  await expect(page.locator('#status-text')).toHaveText('Too many requests. Try again in 25 min.');
+  await expect(page.locator('#sb-state')).toHaveText('rate limited');
+});
+
+test('embed: in a very short results pane the hint goes, the label, countdown and pane stay usable', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 360 });
+  await openWaiting(page, HOSTS[0], PAGES_UNDER_TEST[1], () => ({ ...FULL, retryAfter: 1 }));
+  await pressRun(page);
+  await expect(card(page)).toContainText('Every seat is taken');
+  const pane = await page.locator('#results-container').evaluate((el) => el.clientHeight);
+  expect(pane, 'the pane is shorter than 120 px').toBeLessThan(120);
+  await expect(hint(page)).toBeHidden();
+  await expect(card(page).locator('.rv-empty-label')).toBeVisible();
+  await expect(nextTry(page)).toBeVisible();
+});

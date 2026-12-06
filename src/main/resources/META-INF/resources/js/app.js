@@ -178,6 +178,9 @@ let renderScheduled = false;
 function setStatus(text, state) {
   const el = document.getElementById('status-text');
   if (el) el.textContent = text;
+  // The toolbar pill truncates a long sentence: its tooltip carries the whole of it.
+  const pill = document.getElementById('tb-status');
+  if (pill) pill.title = text;
   // Phones show the same status in the status bar instead of the toolbar.
   const phoneText = document.getElementById('sb-phone-status-text');
   if (phoneText) phoneText.textContent = text;
@@ -502,7 +505,7 @@ function admGiveUp(w, variant, retryAfterS) {
   ADM.pending = 'none';
   ADM.wait = null;
   if (variant === 'wake') { setStatus('The Flink cluster did not wake up. Press Run to try again.', 'error'); setStateBadge('error', 'error'); }
-  else if (variant === 'rate') { setStatus(`Too many requests. Try again in ${Admission.waitText(retryAfterS)}.`, 'stopped'); setStateBadge('stopped', 'no seat'); }
+  else if (variant === 'rate') { setStatus(`Too many requests. Try again in ${Admission.waitText(retryAfterS)}.`, 'stopped'); setStateBadge('stopped', 'rate limited'); }
   else { setStatus('No seat freed up. Press Run to try again.', 'stopped'); setStateBadge('stopped', 'no seat'); }
   syncRunButton();
   renderActiveView();
@@ -622,10 +625,15 @@ function admissionCard() {
     return card('is-wake', 'clock', 'Waking up the Flink cluster…', hint, meta);
   }
   if (w && (shown === 'full' || shown === 'rate')) {
+    // The hint names what is pending: a query (Run), the schema (Build Schema, SPA only) or nothing yet.
+    const wifi = 'Many requests came from your network at once (a shared Wi-Fi does that).';
     const hint = shown === 'rate'
-      ? embedOrSpa('Many requests came from your network at once (a shared Wi-Fi does that). Your query runs by itself in a moment.', 'Your network sent many requests at once. Your query runs by itself in a moment.')
+      ? ADM.pending === 'none' ? `${wifi} We keep trying; press Run and it starts as soon as we get in.`
+        : ADM.pending === 'build' ? `${wifi} Your schema builds by itself in a moment.`
+          : embedOrSpa(`${wifi} Your query runs by itself in a moment.`, 'Your network sent many requests at once. Your query runs by itself in a moment.')
       : ADM.pending === 'none' ? 'We keep trying. Write your SQL meanwhile: press Run and it starts as soon as a seat frees up.'
-        : embedOrSpa('Your query runs by itself as soon as a seat frees up. Keep editing meanwhile.', 'Your query runs by itself when a seat frees up.');
+        : ADM.pending === 'build' ? 'Your schema builds by itself as soon as a seat frees up.'
+          : embedOrSpa('Your query runs by itself as soon as a seat frees up. Keep editing meanwhile.', 'Your query runs by itself when a seat frees up.');
     const stop = ADM.pending === 'none' ? `<div class="wt-actions"><button type="button" class="btn ghost" data-adm-stop>${iconSvg('x', 14)} Stop trying</button></div>` : '';
     return card('is-wait', 'hourglass', shown === 'rate' ? 'Too many requests' : 'Every seat is taken', hint,
       `<div class="adm-next" aria-hidden="true"><span class="adm-next-txt">${admCountdown(w)}</span><span class="adm-bar">${admBar(w)}</span></div>`

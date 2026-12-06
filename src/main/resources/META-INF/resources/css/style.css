@@ -404,6 +404,8 @@ svg { display: block; }
 .embed-app .adm .rv-empty-ic { width: 40px; height: 40px; margin-bottom: 0; }
 .results-body { container-type: size; }
 @container (max-height: 210px) { .adm .rv-empty-ic, .adm .adm-meta { display: none; } .adm { gap: 6px; padding-block: 10px; } }
+/* Shorter still (a short embed): the hint goes too; the label, the countdown and the button stay. */
+@container (max-height: 120px) { .adm .rv-empty-hint { display: none; } }
 @media (prefers-reduced-motion: reduce) {
   /* As specific as the rules that start the icon tile's motion (.adm.is-wait .rv-empty-ic …), or they win. */
   .st-waiting .tb-status-dot, .st-compiling .tb-status-dot,
