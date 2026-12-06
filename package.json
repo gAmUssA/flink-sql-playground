@@ -9,7 +9,8 @@
     "build:editor": "node scripts/build-editor.js",
     "serve": "node scripts/serve-static.js",
     "test:e2e": "playwright test",
-    "lighthouse": "node scripts/lighthouse-check.js"
+    "lighthouse": "node scripts/lighthouse-check.js",
+    "load-test": "node scripts/load-test.mjs"
   },
   "devDependencies": {
     "@playwright/test": "1.65.1",

@@ -244,6 +244,25 @@ Measured: RSS about 1.1 GB after a cold start and two queries with the cache, ab
 0.8 GB without it (`docs/STARTUP.md`); Railway container memory 643 MB after queries
 without the cache.
 
+### Measuring capacity
+
+`npm run load-test` (AGENTS.md, Build and test) drives a running server with N users and gates
+the run: no failed request and a batch p95 of at most 5000 ms. With `--pid` it reports the server's
+resident memory, and with `--hold-streams` the CPU each running stream costs. Local numbers
+(2026-12-06, macOS, built jar without the AOT cache, `-XX:ActiveProcessorCount=4 -Xmx2048m`,
+`FLINK_MAX_SESSIONS=40`, one server running 8, 20, then 32 users of 3 rounds):
+
+| Users | Batch p95 | Errors | Resident memory after the run |
+|-------|-----------|--------|-------------------------------|
+| 8     | 2.8 s     | 0      | 1.16 GB (337 MB before)       |
+| 20    | 0.8 s     | 0      | 1.62 GB                       |
+| 32    | 1.2 s     | 0      | 2.36 GB peak                  |
+
+Resident memory does not fall back when the sessions close: the heap grows toward `-Xmx` and
+stays. One unbounded stream at 5 rows/s held for 30 s cost about 0.02 CPU cores (0.64 cores for 32
+streams, 0.01 idle). These are inputs for sizing, not limits; `FLINK_MAX_SESSIONS` and `-Xmx` stay
+as they are until a sizing round sets them from measurements.
+
 The JVM is configured with `-Xmx2048m -XX:+UseG1GC
 -XX:MetaspaceSize=128m -XX:MaxMetaspaceSize=384m -XX:AOTCache=app.aot` (see `Dockerfile`; the
 AOT cache is trained during the image build, see `docs/STARTUP.md`). There is no
