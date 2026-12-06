@@ -398,7 +398,7 @@ async function admit() {
     startedAt: performance.now(),
     trying: false, slow: false, cancelled: false, escalated: false,
     nextAt: 0, delayMs: 0, controller: null, wakeUp: null,
-    said: null, saidAt: 0, cardKey: null,
+    stateSaid: null, saidAt: 0, cardKey: null, // stateSaid: the last state sentence; saidAt: the last announcement
   };
   ADM.wait = w;
   ADM.gaveUp = null;
@@ -558,8 +558,8 @@ function admUpdate(w) {
   if (ADM.wait !== w) return;
   const shown = admShown(w);
   const said = admSentence(w, shown);
-  if (said && said[0] !== w.said) {
-    w.said = said[0];
+  if (said && said[0] !== w.stateSaid) {
+    w.stateSaid = said[0];
     w.saidAt = performance.now();
     setStatus(said[0], said[1]);
     setStateBadge('waiting', said[2]);
@@ -574,9 +574,9 @@ function admTick(w) {
   const now = performance.now();
   if (!w.escalated && admShown(w) === 'waking' && now - w.startedAt >= ADM_WAKE_SLOW_MS) { w.escalated = true; admUpdate(w); }
   else if ((w.s.state === 'full' || w.s.state === 'rate') && now - w.saidAt >= ADM_REMINDER_MS) {
+    // The reminder is not a state: the next retry with the same answer stays silent.
     w.saidAt = now;
     setStatus('Still waiting for a seat.', 'waiting');
-    w.said = 'Still waiting for a seat.';
   }
   admRefresh(w);
 }

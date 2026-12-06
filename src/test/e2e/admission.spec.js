@@ -141,15 +141,15 @@ const RATE = { status: 429, code: 'RATE_LIMITED', error: 'Too many requests. Try
 const T0 = Date.UTC(2026, 0, 5, 9, 0, 0); // a fixed instant for the page clock; nothing asserts a date
 
 /**
- * Answers each create with what `decide(n)` returns for the n-th one: 'ok' (the stub's 201), 'pass'
- * (the route after this one), or an error answer { status, code, error, retryAfter }.
+ * Answers each create with what `decide(n)` returns (or resolves to) for the n-th one: 'ok' (the
+ * stub's 201), 'pass' (the route after this one), or an error answer { status, code, error, retryAfter }.
  */
 function controlCreates(page, decide) {
   const times = [];
-  const routed = page.route(isCreate, (route) => {
+  const routed = page.route(isCreate, async (route) => {
     if (route.request().method() !== 'POST') return route.fallback();
     times.push(times.length + 1);
-    const a = decide(times.length);
+    const a = await decide(times.length);
     if (a === 'ok' || a === 'pass') return route.fallback();
     const headers = { ...CORS, ...(a.retryAfter === undefined ? {} : { 'Retry-After': String(a.retryAfter) }) };
     return route.fulfill({ status: a.status, contentType: 'application/json', headers, body: JSON.stringify({ error: a.error, code: a.code }) });
@@ -556,4 +556,39 @@ for (const target of PAGES_UNDER_TEST) {
       await expect(card(page)).toHaveCount(0);
     });
   }
+}
+
+/* ---------------- Design QA, round 2: announcements, focus, motion, busy Run ---------------- */
+
+/** A promise the test settles: hold = deferred(); … hold.resolve(value). */
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
+const focusedName = (page) => page.evaluate(() => {
+  const el = document.activeElement;
+  return el.id || (el.textContent || '').trim() || el.tagName;
+});
+
+
+// B1: the 60 s reminder is not a state; the retry after it says nothing.
+for (const target of PAGES_UNDER_TEST) {
+  const host = HOSTS[0];
+
+  test(`${target.name}: two minutes of Full give one reminder a minute and never repeat the state sentence`, async ({ page }) => {
+    await openWaiting(page, host, target, () => ({ ...FULL, retryAfter: 10 }));
+    await pressRun(page);
+    await expect(page.locator('#status-text')).toHaveText('Every seat is taken. Waiting for one…');
+    const from = await page.evaluate(() => { window.__writes = []; return Math.round(performance.now()); });
+    for (let i = 0; i < 13; i++) await advance(page, 10000); // 13 tries 10 s apart: 130 s of Full
+    expect(await creates(page)).toBeGreaterThanOrEqual(13);
+    const writes = (await page.evaluate(() => window.__writes)).map(([t, text]) => [t - from, text]);
+    expect(writes.map(([, text]) => text), JSON.stringify(writes)).toEqual(['Still waiting for a seat.', 'Still waiting for a seat.']);
+    expect(writes[0][0]).toBeGreaterThanOrEqual(60000);
+    expect(writes[0][0]).toBeLessThan(61000);
+    expect(writes[1][0] - writes[0][0]).toBeGreaterThanOrEqual(60000);
+    expect(writes[1][0] - writes[0][0]).toBeLessThan(61000);
+  });
 }
