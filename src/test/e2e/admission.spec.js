@@ -678,3 +678,46 @@ for (const target of PAGES_UNDER_TEST) {
     hold.release();
   });
 }
+
+// B5: Run says it is busy (aria-disabled) while it ignores a press.
+for (const target of PAGES_UNDER_TEST) {
+  const host = HOSTS[0];
+
+  test(`${target.name}: Run is aria-disabled while a press would be ignored, and only then`, async ({ page }) => {
+    const first = deferred();
+    await openWaiting(page, host, target, (n) => (n === 1 ? first.promise : 'ok'), { settle: false });
+    const run = page.locator('#run-query-btn');
+    await expect(run).not.toHaveAttribute('aria-disabled', 'true');
+    // The first second of a Run's wait: no answer yet, Run is not Cancel yet.
+    await run.click();
+    await expect(runLabel(page)).toHaveText('Run Query');
+    await expect(run).toHaveAttribute('aria-disabled', 'true');
+    first.resolve({ ...FULL, retryAfter: 1 });
+    await answered(page);
+    await expect(runLabel(page)).toHaveText('Cancel');
+    await expect(run).not.toHaveAttribute('aria-disabled', /.*/);
+    await advance(page, 1000);
+    await page.clock.resume();
+    await expect(page.locator('.rv-table tbody tr')).toHaveCount(5);
+    await expect(run).not.toHaveAttribute('aria-disabled', /.*/);
+  });
+}
+
+test('embed: Run is aria-disabled while the schema builds after the seat', async ({ page }) => {
+  const build = deferred();
+  await openWaiting(page, HOSTS[0], PAGES_UNDER_TEST[1], () => 'ok', {
+    before: (p) => p.route((u) => /\/execute$/.test(u.pathname), async (route) => {
+      if (/^\s*CREATE/i.test(JSON.parse(route.request().postData() || '{}').sql || '')) await build.promise;
+      return route.fallback();
+    }),
+  });
+  const run = page.locator('#run-query-btn');
+  await run.click();
+  await expect.poll(() => page.evaluate(() => !!sessionId)).toBe(true);
+  await expect(runLabel(page)).toHaveText('Run Query');
+  await expect(run).toHaveAttribute('aria-disabled', 'true');
+  build.resolve();
+  await page.clock.resume();
+  await expect(page.locator('.rv-table tbody tr')).toHaveCount(5);
+  await expect(run).not.toHaveAttribute('aria-disabled', /.*/);
+});

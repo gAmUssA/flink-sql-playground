@@ -795,12 +795,16 @@ function setRunningUI(running) {
 
 // Run Query, Stop while a query runs, or Cancel while a Run or Build Schema waits for a seat (once
 // the wait is real: an answer came, or the first try is slow). It stays enabled and focusable: a
-// disabled button drops keyboard focus, and Cancel must be reachable.
+// disabled button drops keyboard focus, and Cancel must be reachable. While Run Query ignores a
+// press (a wait not yet real, the embed's schema build after the seat) it says so with
+// aria-disabled.
 function syncRunButton() {
   const btn = runButton();
   if (!btn) return;
   const w = ADM.wait;
   const mode = R.running ? 'stop' : w && ADM.pending !== 'none' && (w.s.state || w.slow) ? 'cancel' : 'run';
+  if (mode === 'run' && (admWaiting() || (EMBED && embedStarting))) btn.setAttribute('aria-disabled', 'true');
+  else btn.removeAttribute('aria-disabled');
   if (btn.dataset.mode === mode) return;
   btn.dataset.mode = mode;
   btn.classList.toggle('is-running', mode === 'stop');
@@ -832,6 +836,7 @@ function onEmbedFiddleReplaced() {
 // query can run. Never creates more than one session, whatever the number of Runs.
 async function embedPrepare() {
   embedStarting = true;
+  syncRunButton();
   const epoch = embedEpoch;
   const replaced = () => {
     if (epoch === embedEpoch) return false;
@@ -862,6 +867,7 @@ async function embedPrepare() {
     return true;
   } finally {
     embedStarting = false;
+    syncRunButton();
   }
 }
 

@@ -399,6 +399,7 @@ svg { display: block; }
    Solid surface, no gradient: calm, and measurable. */
 .btn.run.is-waiting { color: var(--text); background: var(--surface-2); border-color: var(--border-strong); box-shadow: none; }
 .btn.run.is-waiting:hover { background: var(--surface-3); filter: none; }
+.btn.run[aria-disabled="true"] { cursor: progress; }
 /* Embed: a smaller icon tile; in a short results pane the icon and the meta line go first. */
 .embed-app .adm .rv-empty-ic { width: 40px; height: 40px; margin-bottom: 0; }
 .results-body { container-type: size; }

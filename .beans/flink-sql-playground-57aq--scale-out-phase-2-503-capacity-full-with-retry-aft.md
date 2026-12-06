@@ -5,7 +5,7 @@ status: in-progress
 type: task
 priority: normal
 created_at: 2026-12-06T06:42:19Z
-updated_at: 2026-12-06T09:50:20Z
+updated_at: 2026-12-06T09:51:03Z
 parent: flink-sql-playground-yz6o
 ---
 
@@ -53,6 +53,6 @@ Old = a page loaded before phase 2 (never sends placement=remote); new = phase 2
 - [x] B2: focus in the card follows the wait's end (seat: Run; give-up: Try again) and a Full to Rate limited redraw
 - [x] B3: the embed keeps focus on Try again after a give-up
 - [x] B4: the icon tile is still under prefers-reduced-motion in every state
-- [ ] B5: aria-disabled on Run while a press is ignored
+- [x] B5: aria-disabled on Run while a press is ignored
 - [ ] Advisories 1, 3, 4, 5: card copy for a pending build and an idle rate limit, title on #tb-status, short-pane hint, "rate limited" badge
 - [ ] Spec and prototype corrections in docs/design/admission-ux.md and admission-ux/prototype.html
