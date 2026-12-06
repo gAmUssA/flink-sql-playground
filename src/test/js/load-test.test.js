@@ -86,6 +86,25 @@ test('arguments: defaults, options and usage errors', async () => {
 
 test('percentiles are nearest-rank and empty input has none', async () => {
   const { latencyStats } = await load();
-  assert.deepEqual(latencyStats([30, 10, 20, 40]), { n: 4, p50: 30, p95: 40, max: 40 });
+  // p50 of 4 values: rank ceil(2) = 2, the second smallest. p95: rank ceil(3.8) = 4.
+  assert.deepEqual(latencyStats([30, 10, 20, 40]), { n: 4, p50: 20, p95: 40, max: 40 });
+  assert.deepEqual(latencyStats([7]), { n: 1, p50: 7, p95: 7, max: 7 });
   assert.deepEqual(latencyStats([]), { n: 0, p50: null, p95: null, max: null });
+});
+
+test('p95 at an integral rank is the 95th-percent value, not the one after it', async () => {
+  const { percentile } = await load();
+  const values = (fast, slow) => [...Array(fast).fill(100), ...Array(slow).fill(6000)];
+  assert.equal(percentile(values(19, 1), 0.95), 100); // rank 19 of 20
+  assert.equal(percentile(values(57, 3), 0.95), 100); // rank 57 of 60
+  assert.equal(percentile(values(18, 2), 0.95), 6000); // only 90% are fast
+  assert.equal(percentile(values(91, 5), 0.95), 6000); // rank ceil(91.2) = 92 of 96
+  assert.equal(percentile(values(92, 4), 0.95), 100);
+});
+
+test('19 fast batch queries and 1 slow one meet the p95 limit', async () => {
+  const { latencyStats, evaluate } = await load();
+  const batch = latencyStats([...Array(19).fill(100), 6000]);
+  assert.deepEqual(batch, { n: 20, p50: 100, p95: 100, max: 6000 });
+  assert.deepEqual(evaluate({ batch, errors: {} }), []);
 });

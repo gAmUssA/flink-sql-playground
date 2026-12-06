@@ -73,11 +73,17 @@ export function parseArgs(argv) {
   return { base: base.replace(/\/$/, ''), users, rounds, holdSeconds, pid };
 }
 
-/** Nearest-rank percentile of the values (0 < p <= 1), or null when there are none. */
+/**
+ * Nearest-rank percentile of the values (0 < p <= 1), or null when there are none: the smallest
+ * value with at least p of the values at or below it, the one at rank ceil(n * p).
+ */
 export function percentile(values, p) {
   if (values.length === 0) return null;
   const sorted = values.slice().sort((x, y) => x - y);
-  return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))];
+  // The epsilon keeps a product such as 60 * 0.95 that floating point puts a hair over an integer
+  // on that integer's rank.
+  const rank = Math.ceil(sorted.length * p - 1e-9);
+  return sorted[Math.min(sorted.length, Math.max(1, rank)) - 1];
 }
 
 /** n, p50, p95 and max (whole milliseconds) of one request kind's latencies. */
