@@ -199,8 +199,11 @@ There is no manual deploy step. **Merging to `main` deploys.**
 - Work is tracked as beans (`.beans/`, `beans prime` for the CLI guide). Commit bean files
   with the code they describe. Record decisions that later work depends on as an ADR in
   `docs/adr/`.
-- On the maintainer's machine a git guard (Airlock) blocks plain `git push` to this
-  (non-Confluent) repo. Push with `zsh -ic 'git push-external -u origin <branch>'`:
-  `push-external` comes from the maintainer's zsh config, so a non-interactive shell does
-  not see it. It scans every commit in the pushed history (about a minute). Never push with
-  `/opt/homebrew/bin/git` or `/usr/bin/git` to skip the guard. Then `gh pr create`.
+- Pushing depends on the machine. Then `gh pr create`.
+  - **Corporate (Confluent) laptop:** a git guard (Airlock) blocks plain `git push` to this
+    non-Confluent repo. Push with `zsh -ic 'git push-external -u origin <branch>'`:
+    `push-external` comes from the maintainer's zsh config, so a non-interactive shell does
+    not see it. It scans every commit in the pushed history (about a minute). Never push with
+    `/opt/homebrew/bin/git` or `/usr/bin/git` to skip the guard.
+  - **Any other machine** (the maintainer's personal laptop included): there is no guard and
+    no `push-external`. Push with `git push -u origin <branch>`.
