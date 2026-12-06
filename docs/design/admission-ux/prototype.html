@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<!-- Design artefact for docs/design/admission-ux.md. Ships nowhere. Its CSS copies the real tokens
+     from css/style.css (cobalt, nebula, carbon) on purpose: it must not link production files.
+     Views: prototype.html (interactive, with a switcher) and
+     prototype.html?sheet=1&surface=spa|embed&theme=cobalt|nebula|carbon (every state, frozen, for screenshots). -->
+<html lang="en" data-theme="nebula" data-density="regular" data-glow="off">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Admission control UX prototype</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" />
+<style>
+/* ===================== Copied tokens (css/style.css, unchanged) ===================== */
+:root {
+  --mono: 'IBM Plex Mono', ui-monospace, monospace;
+  --ui: 'IBM Plex Sans', system-ui, sans-serif;
+  --accent: #3b82f6;
+  --r-sm: 6px; --r-md: 9px; --r-lg: 14px;
+}
+[data-theme="nebula"] {
+  --bg-0: #08080f; --bg-1: #0c0c16;
+  --surface: #111120; --surface-2: #16162a; --surface-3: #1d1d34;
+  --border: rgba(255,255,255,0.07); --border-2: rgba(255,255,255,0.12); --border-strong: rgba(255,255,255,0.18);
+  --text: #ecebf6; --text-2: #a7a6c2; --text-3: #84839f;
+  --tk-kw: #b79bff; --tk-fn: #f57bb8; --tk-id: #dcdbf0; --tk-num: #ffc25c; --tk-com: #7d7d9b;
+  --op-i: #34d399; --op-uu: #fbbf24; --op-du: #f87171; --op-d: #ef4444;
+  --editor-bg: #0c0c16; color-scheme: dark;
+}
+[data-theme="carbon"] {
+  --bg-0: #060708; --bg-1: #0a0b0c;
+  --surface: #0f1011; --surface-2: #151617; --surface-3: #1c1d1f;
+  --border: rgba(255,255,255,0.09); --border-2: rgba(255,255,255,0.14); --border-strong: rgba(255,255,255,0.22);
+  --text: #f2f3f4; --text-2: #a0a3a7; --text-3: #7f848a;
+  --tk-kw: #c0a6ff; --tk-fn: #ff7bb0; --tk-id: #e3e4e6; --tk-num: #ffc15c; --tk-com: #797f85;
+  --op-i: #34d399; --op-uu: #fbbf24; --op-du: #f87171; --op-d: #ef4444;
+  --r-sm: 4px; --r-md: 5px; --r-lg: 7px;
+  --editor-bg: #0a0b0c; color-scheme: dark;
+}
+[data-theme="cobalt"] {
+  --bg-0: #eef0f5; --bg-1: #f5f6fa;
+  --surface: #ffffff; --surface-2: #f5f6fa; --surface-3: #eceef4;
+  --border: rgba(20,21,40,0.09); --border-2: rgba(20,21,40,0.14); --border-strong: rgba(20,21,40,0.22);
+  --text: #1a1b2b; --text-2: #565873; --text-3: #696b89;
+  --tk-kw: #7c3aed; --tk-fn: #d52473; --tk-id: #1f2233; --tk-num: #b45309; --tk-com: #6d708c;
+  --op-i: #047857; --op-uu: #b45309; --op-du: #dc2626; --op-d: #b91c1c;
+  --editor-bg: #ffffff; color-scheme: light;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { font-family: var(--ui); background: var(--bg-0); color: var(--text); -webkit-font-smoothing: antialiased; }
+button { font-family: inherit; cursor: pointer; border: none; background: none; color: inherit; }
+svg { display: block; }
+.btn { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; padding: 9px 14px; border-radius: var(--r-md); white-space: nowrap; color: var(--text); }
+.btn.sm { padding: 6px 11px; font-size: 12.5px; font-weight: 500; }
+.btn.outline { background: var(--surface-2); border: 1px solid var(--border-2); color: var(--text); }
+.btn.ghost { background: transparent; border: 1px solid transparent; color: var(--text-2); }
+.btn.run { color: #fff; border: 1px solid color-mix(in oklab, var(--accent) 70%, black);
+  background: linear-gradient(140deg, color-mix(in oklab, var(--accent) 96%, white), color-mix(in oklab, var(--accent) 78%, black)); }
+.btn.run.is-running { background: linear-gradient(140deg, #ef4444, #b91c1c); border-color: #991b1b; }
+.toolbar { display: flex; align-items: center; gap: 10px; padding: 11px 16px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); background: color-mix(in oklab, var(--surface) 50%, transparent); }
+.tb-sep { width: 1px; height: 22px; background: var(--border-2); }
+.tb-spacer { flex: 1; min-width: 0; }
+.segmented { display: inline-flex; padding: 3px; gap: 2px; border: 1px solid var(--border-2); border-radius: var(--r-md); background: var(--surface-2); }
+.segmented span { font-size: 12.5px; font-weight: 600; padding: 6px 13px; border: 1px solid transparent; border-radius: calc(var(--r-md) - 3px); color: var(--text-2); }
+.segmented span.is-on { background: var(--surface-3); color: var(--text); border-color: var(--border-2); }
+.tb-status { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; font-size: 12.5px; font-weight: 500; color: var(--text-2); max-width: 280px; overflow: hidden; }
+.tb-status .status-text { overflow: hidden; text-overflow: ellipsis; }
+.tb-status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); flex: 0 0 auto; }
+.st-ready .tb-status-dot { background: #22c55e; box-shadow: 0 0 0 3px color-mix(in oklab, #22c55e 20%, transparent); }
+.st-compiling .tb-status-dot { background: #fbbf24; animation: pulse 1s infinite; }
+.st-error .tb-status-dot { background: #ef4444; }
+@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+.panel-head { display: flex; align-items: center; gap: 10px; padding: 9px 16px; border-bottom: 1px solid var(--border); background: color-mix(in oklab, var(--surface) 40%, transparent); }
+.panel-title { font-size: 11px; font-weight: 700; letter-spacing: 0.15em; text-transform: uppercase; color: var(--text-2); }
+.code { font-family: var(--mono); font-size: 12.5px; line-height: 21px; padding: 10px 16px; background: var(--editor-bg); color: var(--tk-id); white-space: pre; overflow: hidden; }
+.code .kw { color: var(--tk-kw); } .code .fn { color: var(--tk-fn); } .code .num { color: var(--tk-num); } .code .com { color: var(--tk-com); }
+.caret { display: inline-block; width: 2px; height: 15px; vertical-align: -3px; background: var(--accent); }
+.results { display: flex; flex-direction: column; background: var(--bg-1); min-height: 0; flex: 1 1 0; }
+.results-head { display: flex; align-items: center; padding: 0 12px 0 4px; border-bottom: 1px solid var(--border); background: color-mix(in oklab, var(--surface) 35%, transparent); }
+.rtab { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; font-size: 12.5px; font-weight: 600; color: var(--text-3); padding: 12px 15px; position: relative; }
+.rtab.is-active { color: var(--text); }
+.rtab.is-active::after { content: ''; position: absolute; left: 12px; right: 12px; bottom: -1px; height: 2px; background: var(--accent); border-radius: 2px 2px 0 0; }
+.results-body { flex: 1; overflow: auto; min-height: 0; position: relative; }
+.rv-empty { height: 100%; min-height: 200px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--text-3); padding: 20px; }
+.rv-empty-ic { width: 56px; height: 56px; border-radius: var(--r-lg); display: grid; place-items: center; background: var(--surface-2); border: 1px solid var(--border); color: var(--text-3); margin-bottom: 4px; }
+.rv-empty-label { margin: 0; font-size: 14px; font-weight: 600; color: var(--text-2); }
+.rv-empty-hint { font-size: 12.5px; max-width: 360px; text-align: center; line-height: 1.5; }
+.wt-actions { display: flex; justify-content: center; padding: 4px 0 8px; }
+.rv-empty .wt-actions { padding-top: 10px; }
+.statusbar { display: flex; align-items: center; gap: 18px; padding: 7px 20px; font-family: var(--mono); font-size: 11px; color: var(--text-3); border-top: 1px solid var(--border); background: color-mix(in oklab, var(--accent) 8%, var(--surface)); }
+.sb-item { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.sb-session { color: var(--text-2); }
+.sb-spacer { flex: 1; }
+.sb-state i { width: 7px; height: 7px; border-radius: 50%; background: var(--text-3); display: inline-block; }
+.sb-state.st-ready i, .sb-state.st-running i { background: #22c55e; }
+.sb-state.st-error i { background: #ef4444; }
+/* embed.css (copied) */
+.embed-bar { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--border); background: color-mix(in oklab, var(--surface) 50%, transparent); }
+.embed-mode { font-family: var(--mono); font-size: 11.5px; color: var(--text-2); white-space: nowrap; }
+.embed-foot { display: flex; align-items: center; gap: 12px; min-height: 28px; padding: 4px 12px; border-top: 1px solid var(--border); background: color-mix(in oklab, var(--surface) 50%, transparent); }
+.embed-foot .tb-status { max-width: none; flex: 1 1 auto; min-width: 0; font-size: 12px; }
+.f-embed .results { border-top: 1px solid var(--border); }
+.f-embed .rv-empty { min-height: 0; }
+.f-embed.is-narrow .embed-mode { display: none; }
+
+/* ===================== PROPOSED: new CSS for style.css (the developer copies this block) ===================== */
+/* Waiting states share the empty-state card (.rv-empty). Colours are existing tokens only:
+   --op-uu (amber) means "waiting", --op-i (green) "seat found"; text stays --text / --text-2 / --text-3. */
+.st-waiting .tb-status-dot { background: var(--op-uu); animation: pulse 1.6s ease-in-out infinite; }
+.sb-state.st-waiting i { background: var(--op-uu); }
+/* Grows past the pane (min-height, like .rv-nf) so a short pane scrolls instead of clipping the top. */
+.adm { height: auto; min-height: 100%; text-align: center; }
+.adm .rv-empty-label { color: var(--text); }
+.adm .rv-empty-hint { color: var(--text-2); max-width: 400px; }
+.adm.is-wait .rv-empty-ic { color: var(--op-uu); border-color: color-mix(in oklab, var(--op-uu) 40%, var(--border)); animation: adm-breathe 2.4s ease-in-out infinite; }
+.adm.is-wake .rv-empty-ic { animation: adm-breathe 2.4s ease-in-out infinite; }
+.adm.is-done .rv-empty-ic { color: var(--op-i); border-color: color-mix(in oklab, var(--op-i) 40%, var(--border)); animation: adm-pop .22s cubic-bezier(.2,.8,.2,1) both; }
+.adm.is-stop .rv-empty-ic { color: var(--text-2); }
+@keyframes adm-breathe { 0%,100% { border-color: color-mix(in oklab, currentColor 40%, var(--border)); } 50% { border-color: var(--border); } }
+@keyframes adm-pop { from { transform: scale(.9); opacity: .4; } to { transform: none; opacity: 1; } }
+/* The ticking part: aria-hidden, solid background so the measured contrast is the real one. */
+.adm-next { display: inline-flex; flex-direction: column; align-items: center; gap: 6px; margin-top: 4px; }
+.adm-next-txt { font-family: var(--mono); font-size: 12px; color: var(--text-2); padding: 3px 10px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border-2); font-variant-numeric: tabular-nums; }
+.adm-next-txt b { color: var(--text); font-weight: 600; }
+.adm-bar { width: 120px; height: 3px; border-radius: 3px; background: var(--border-2); overflow: hidden; }
+.adm-bar i { display: block; height: 100%; background: var(--op-uu); transform-origin: left; animation: adm-drain var(--adm-dur, 12s) linear both; }
+@keyframes adm-drain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+.adm-meta { font-family: var(--mono); font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.adm .wt-actions .btn { min-height: 36px; }
+/* Run while a Run waits for a seat: the button cancels, like Run turns into Stop while running.
+   Solid surface, no gradient: calm, and measurable. */
+.btn.run.is-waiting { color: var(--text); background: var(--surface-2); border-color: var(--border-strong); box-shadow: none; }
+.btn.run.is-waiting:hover { background: var(--surface-3); filter: none; }
+/* Embed: a smaller icon tile; in a short results pane the icon and the meta line go first. */
+.embed-app .adm .rv-empty-ic { width: 40px; height: 40px; margin-bottom: 0; }
+.results-body { container-type: size; }
+@container (max-height: 210px) { .adm .rv-empty-ic, .adm .adm-meta { display: none; } .adm { gap: 6px; padding-block: 10px; } }
+@media (prefers-reduced-motion: reduce) {
+  .st-waiting .tb-status-dot, .st-compiling .tb-status-dot, .adm .rv-empty-ic { animation: none; }
+  .adm-bar { display: none; } /* the text countdown stays; it changes text, it does not move */
+}
+@media (pointer: coarse) { .adm .wt-actions .btn { min-height: 44px; } }
+/* ===================== end of PROPOSED ===================== */
+
+/* ===================== Prototype chrome (not part of the design) ===================== */
+.proto-bar { position: sticky; top: 0; z-index: 10; display: flex; flex-wrap: wrap; gap: 14px; align-items: center; padding: 10px 16px; background: var(--surface); border-bottom: 1px solid var(--border-2); font-size: 12.5px; }
+.proto-bar label { display: inline-flex; gap: 6px; align-items: center; color: var(--text-2); }
+.proto-bar select { font: inherit; color: var(--text); background: var(--surface-2); border: 1px solid var(--border-2); border-radius: 6px; padding: 4px 6px; }
+.proto-note { color: var(--text-2); max-width: 980px; padding: 10px 16px 0; font-size: 12.5px; line-height: 1.5; }
+.stage { padding: 16px; display: flex; flex-wrap: wrap; gap: 18px; align-items: flex-start; }
+.cell { display: flex; flex-direction: column; gap: 6px; }
+.cell-cap { font-family: var(--mono); font-size: 11.5px; color: var(--text-2); }
+.cell-cap b { color: var(--text); }
+.frame { display: flex; flex-direction: column; border: 1px solid var(--border-2); border-radius: 10px; overflow: hidden; background: var(--bg-0); }
+.f-spa { width: 860px; height: 520px; }
+.f-embed { width: 560px; height: 520px; }
+.f-embed.is-narrow { width: 400px; }
+.f-embed .code { height: 135px; flex: 0 0 auto; }
+.f-spa .code { height: 84px; flex: 0 0 auto; }
+.frozen *, .frozen *::before, .frozen *::after { animation: none !important; transition: none !important; }
+.frozen .adm-bar i { transform: scaleX(.58); }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+</style>
+</head>
+<body>
+<div class="proto-bar" id="proto-bar">
+  <b>Admission UX prototype</b>
+  <label>Theme <select id="p-theme"><option>cobalt</option><option selected>nebula</option><option>carbon</option></select></label>
+  <label>Surface <select id="p-surface"><option value="spa">SPA</option><option value="embed">Embed</option></select></label>
+  <label>State <select id="p-state"></select></label>
+  <label>Accent <select id="p-accent"></select></label>
+  <label><input type="checkbox" id="p-all" /> every state</label>
+</div>
+<p class="proto-note" id="proto-note">The countdown ticks here. The ticking text is <code>aria-hidden</code>; the line under each frame shows what the status live region says on entering the state, and nothing more is announced while it counts down (one reminder per minute). Turn on reduced motion in the OS to see the static fallback.</p>
+<div class="stage" id="stage"></div>
+
+<script>
+const ICONS = {
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  hourglass: '<path d="M6 2h12M6 22h12M7 2v3.5a5 5 0 0 0 10 0V2M7 22v-3.5a5 5 0 0 1 10 0V22"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>',
+  check: '<path d="M20 6L9 17l-5-5"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
+  pulse: '<path d="M2 12h4l3 8 4-16 3 8h6"/>',
+  flow: '<rect x="2" y="9" width="6" height="6" rx="1"/><rect x="16" y="9" width="6" height="6" rx="1"/><rect x="9" y="3" width="6" height="6" rx="1"/><rect x="9" y="15" width="6" height="6" rx="1"/><path d="M8 12h1M15 12h1"/>',
+  play: '<path d="M6 4l14 8-14 8V4z" fill="currentColor" stroke="none"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/>',
+  x: '<path d="M18 6L6 18M6 6l12 12"/>',
+  plus: '<path d="M12 5v14"/><path d="M5 12h14"/>',
+  db: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
+  ext: '<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+  dot: '<circle cx="12" cy="12" r="4" fill="currentColor" stroke="none"/>',
+  refresh: '<path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>'
+};
+function icon(name, size = 16) {
+  const fill = ICONS[name].includes('fill="currentColor"') ? '' : ' fill="none"';
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24"${fill} stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
+}
+const ACCENTS = ['#8b5cf6', '#a78bfa', '#3b82f6', '#22d3ee', '#10b981', '#ec4899'];
+
+/* Every state, with its copy per surface. `status` is the one sentence the status live region
+   says on entering the state. `run` is what the Run button shows. */
+const STATES = [
+  { id: 'waking', name: '1 Waking', kind: 'wake', ic: 'clock', run: 'cancel', st: 'compiling', sb: 'waking',
+    status: 'Waking up the Flink cluster…',
+    label: 'Waking up the Flink cluster…',
+    hint: { spa: 'This usually takes a few seconds. Keep writing; nothing you type is lost.', embed: 'This usually takes a few seconds.' } },
+  { id: 'waking-long', name: '1b Waking, past 15 s', kind: 'wake', ic: 'clock', run: 'cancel', st: 'compiling', sb: 'waking',
+    status: 'Still waking up the Flink cluster…',
+    label: 'Waking up the Flink cluster…',
+    hint: { spa: 'Taking longer than usual. Still trying; your SQL stays here.', embed: 'Taking longer than usual. Still trying.' },
+    meta: true },
+  { id: 'full', name: '2 Full, Run pressed', kind: 'wait', ic: 'hourglass', run: 'cancel', st: 'waiting', sb: 'waiting',
+    status: 'Every seat is taken. Waiting for one…',
+    label: 'Every seat is taken',
+    hint: { spa: 'Your query runs by itself as soon as a seat frees up. Keep editing meanwhile.', embed: 'Your query runs by itself when a seat frees up.' },
+    next: true, meta: true },
+  { id: 'full-load', name: '2b Full, no Run yet (SPA only)', spaOnly: true, kind: 'wait', ic: 'hourglass', run: 'run', st: 'waiting', sb: 'waiting',
+    status: 'Every seat is taken. Trying again by itself.',
+    label: 'Every seat is taken',
+    hint: { spa: 'We keep trying. Write your SQL meanwhile: press Run and it starts as soon as a seat frees up.' },
+    next: true, meta: true, action: 'stop' },
+  { id: 'rate', name: '4 Rate limited, Run pressed', kind: 'wait', ic: 'hourglass', run: 'cancel', st: 'waiting', sb: 'waiting',
+    status: 'Too many requests. Retrying by itself…',
+    label: 'Too many requests',
+    hint: { spa: 'Many requests came from your network at once (a shared Wi-Fi does that). Your query runs by itself in a moment.', embed: 'Your network sent many requests at once. Your query runs by itself in a moment.' },
+    next: true, meta: true },
+  { id: 'gaveup', name: '3 Gave up (was full)', kind: 'stop', ic: 'info', run: 'run', st: 'stopped', sb: 'no seat',
+    status: 'No seat freed up. Press Run to try again.',
+    label: 'No seat freed up',
+    hint: { spa: 'We tried for 3 minutes. Your SQL is still here. Try again now, or in a few minutes.', embed: 'We tried for 3 minutes. Your SQL is still here.' },
+    action: 'retry' },
+  { id: 'gaveup-wake', name: '3b Gave up (never woke)', kind: 'stop', ic: 'info', run: 'run', st: 'error', sb: 'error',
+    status: 'The Flink cluster did not wake up. Press Run to try again.',
+    label: 'The Flink cluster did not wake up',
+    hint: { spa: 'Your SQL is still here. Try again in a moment.', embed: 'Your SQL is still here. Try again in a moment.' },
+    action: 'retry' },
+  { id: 'seat', name: '5 Seat found (after waiting)', kind: 'done', ic: 'check', run: 'stop', st: 'ready', sb: 'live',
+    status: 'Seat found. Running your query…',
+    label: 'Seat found',
+    hint: { spa: 'Running your query…', embed: 'Running your query…' } },
+  { id: 'cancelled', name: 'Cancelled (back to idle)', kind: 'idle', run: 'run', st: 'ready', sb: 'ready',
+    status: 'Stopped waiting. Press Run to try again.' }
+];
+
+const SQL = `<span class="kw">SELECT</span> page, <span class="fn">COUNT</span>(*) <span class="kw">AS</span> views
+<span class="kw">FROM</span> clicks
+<span class="kw">GROUP BY</span> page<span class="caret"></span>`;
+
+function card(s, surface, frozen) {
+  if (s.kind === 'idle') {
+    return `<div class="rv-empty"><div class="rv-empty-ic">${icon('grid', 26)}</div><p class="rv-empty-label">No rows yet</p><span class="rv-empty-hint">Run the query to materialize results.</span></div>`;
+  }
+  const cls = { wake: 'is-wake', wait: 'is-wait', stop: 'is-stop', done: 'is-done' }[s.kind];
+  const secs = frozen ? 12 : '<span data-tick>12</span>';
+  const next = s.next ? `<div class="adm-next" aria-hidden="true"><span class="adm-next-txt" data-measure="countdown">Next try in <b data-measure="countdown number">${secs} s</b></span><span class="adm-bar"><i style="--adm-dur:12s"></i></span></div>` : '';
+  const meta = s.meta ? `<span class="adm-meta" aria-hidden="true" data-measure="meta line">Waiting ${s.id === 'waking-long' ? '0:16' : '0:48'} · stops after 3:00</span>` : '';
+  let action = '';
+  if (s.action === 'stop') action = `<div class="wt-actions"><button type="button" class="btn ghost" data-measure="Stop trying button">${icon('x', 14)} Stop trying</button></div>`;
+  if (s.action === 'retry') action = `<div class="wt-actions"><button type="button" class="btn outline" data-measure="Try again button">${icon('refresh', 14)} Try again</button></div>`;
+  const id = `adm-l-${surface}-${s.id}`;
+  return `<div class="rv-empty adm ${cls}" role="group" aria-labelledby="${id}">
+    <div class="rv-empty-ic">${icon(s.ic, surface === 'embed' ? 22 : 26)}</div>
+    <p class="rv-empty-label" id="${id}" data-measure="card label">${s.label}</p>
+    <span class="rv-empty-hint" data-measure="card hint">${s.hint[surface]}</span>
+    ${next}${meta}${action}</div>`;
+}
+
+function runBtn(s, small) {
+  const sm = small ? ' sm' : '';
+  if (s.run === 'cancel') return `<button class="btn run is-waiting${sm}" data-measure="Run as Cancel">${icon('x', 14)} <span>Cancel</span></button>`;
+  if (s.run === 'stop') return `<button class="btn run is-running${sm}">${icon('stop', 14)} <span>Stop</span></button>`;
+  return `<button class="btn run${sm}">${icon('play', 14)} <span>Run Query</span></button>`;
+}
+
+function statusPill(s, extraCls = '') {
+  return `<span class="tb-status st-${s.st}${extraCls}"><i class="tb-status-dot"></i><span class="status-text" data-measure="status text">${s.status}</span></span>`;
+}
+
+function tabs(spa) {
+  return `<div class="results-head"><button class="rtab is-active">${icon('grid', 13)} Table</button><button class="rtab">${icon('pulse', 13)} Changelog</button>${spa ? `<button class="rtab">${icon('pulse', 13)} Throughput</button>` : ''}<button class="rtab">${icon('flow', 13)} Job Graph</button><button class="rtab">${icon('clock', 13)} Timeline</button></div>`;
+}
+
+function spaFrame(s, frozen) {
+  return `<div class="frame f-spa">
+    <div class="toolbar">
+      <button class="btn outline">${icon('plus', 15)} Build Schema</button>
+      ${runBtn(s)}
+      <div class="tb-sep"></div>
+      <div class="segmented"><span class="is-on">Streaming</span><span>Batch</span></div>
+      <div class="tb-spacer"></div>
+      ${statusPill(s)}
+    </div>
+    <div class="panel-head"><span class="panel-title">Query</span></div>
+    <div class="code">${SQL}</div>
+    <section class="results">${tabs(true)}<div class="results-body" ${s.kind === 'wake' ? 'aria-busy="true"' : ''}>${card(s, 'spa', frozen)}</div></section>
+    <footer class="statusbar">
+      <span class="sb-item sb-session">${s.kind === 'done' ? 'session 3f9c21aa' : 'no session'}</span>
+      <span class="sb-item">Streaming</span><span class="sb-item">0 rows</span>
+      <div class="sb-spacer"></div><span class="sb-item">apache flink 2.3</span>
+      <span class="sb-item sb-state st-${s.st === 'compiling' ? 'waiting' : s.st}" data-measure="status bar state"><i></i> ${s.sb}</span>
+    </footer>
+  </div>`;
+}
+
+function embedFrame(s, frozen, narrow) {
+  return `<div class="frame f-embed embed-app${narrow ? ' is-narrow' : ''}">
+    <div class="embed-bar">
+      ${runBtn(s, true)}
+      <button class="btn outline sm">${icon('db', 14)} Schema</button>
+      <span class="embed-mode">Streaming</span>
+      <div class="tb-spacer"></div>
+      <a class="btn ghost sm">Open in playground ${icon('ext', 13)}</a>
+    </div>
+    <div class="code">${SQL}</div>
+    <section class="results">${tabs(false)}<div class="results-body">${card(s, 'embed', frozen)}</div></section>
+    <footer class="embed-foot">${statusPill(s)}</footer>
+  </div>`;
+}
+
+const q = new URLSearchParams(location.search);
+const SHEET = q.has('sheet');
+const $ = (id) => document.getElementById(id);
+function applyTheme(theme, accent) {
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.style.setProperty('--accent', accent);
+}
+
+function render() {
+  const theme = SHEET ? (q.get('theme') || 'nebula') : $('p-theme').value;
+  const accent = q.get('accent') || (SHEET ? '#3b82f6' : $('p-accent').value);
+  const surface = SHEET ? (q.get('surface') || 'spa') : $('p-surface').value;
+  const all = SHEET || $('p-all').checked;
+  applyTheme(theme, accent);
+  const list = STATES.filter((s) => (all || s.id === $('p-state').value) && !(surface === 'embed' && s.spaOnly));
+  const html = list.map((s) => `<div class="cell"><div class="cell-cap"><b>${s.name}</b> · ${surface} · ${theme}</div>${surface === 'spa' ? spaFrame(s, SHEET) : embedFrame(s, SHEET, false)}<div class="cell-cap">announced: “${s.status}”</div></div>`);
+  if (surface === 'embed' && all) {
+    const full = STATES.find((s) => s.id === 'full');
+    html.push(`<div class="cell"><div class="cell-cap"><b>2 Full, 400 px wide</b> · embed · ${theme}</div>${embedFrame(full, SHEET, true)}<div class="cell-cap">“Streaming” hides below 420 px</div></div>`);
+  }
+  $('stage').innerHTML = html.join('');
+  document.body.classList.toggle('frozen', SHEET);
+}
+
+if (SHEET) { $('proto-bar').remove(); $('proto-note').remove(); }
+else {
+  $('p-state').innerHTML = STATES.map((s) => `<option value="${s.id}">${s.name}</option>`).join('');
+  $('p-state').value = 'full';
+  $('p-accent').innerHTML = ACCENTS.map((c) => `<option ${c === '#3b82f6' ? 'selected' : ''}>${c}</option>`).join('');
+  ['p-theme', 'p-surface', 'p-state', 'p-accent', 'p-all'].forEach((id) => $(id).addEventListener('change', render));
+  // A live countdown in the interactive view: 12 → 0, then "Trying now…", then again.
+  let left = 12;
+  setInterval(() => {
+    left = left <= 0 ? 12 : left - 1;
+    document.querySelectorAll('[data-tick]').forEach((el) => {
+      const txt = el.closest('.adm-next-txt');
+      if (left === 0) { txt.innerHTML = 'Trying now…'; }
+      else el.textContent = left;
+    });
+    if (left === 12) render();
+  }, 1000);
+}
+render();
+</script>
+</body>
+</html>
