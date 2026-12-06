@@ -592,3 +592,54 @@ for (const target of PAGES_UNDER_TEST) {
     expect(writes[1][0] - writes[0][0]).toBeLessThan(61000);
   });
 }
+
+// B2: focus in the card follows the end of the wait and a redraw of the card.
+test('SPA: focus on "Stop trying" follows the wait to Run when the seat comes', async ({ page }) => {
+  let open = false;
+  await openWaiting(page, HOSTS[0], PAGES_UNDER_TEST[0], () => (open ? 'ok' : { ...FULL, retryAfter: 1 }));
+  await page.locator('[data-adm-stop]').focus();
+  await advance(page, 1000);
+  await expect(page.locator('[data-adm-stop]')).toBeFocused(); // a retry keeps it
+  open = true;
+  await advance(page, 1000);
+  await expect(page.locator('#status-text')).toHaveText(/Session ready/);
+  await expect(page.locator('#run-query-btn')).toBeFocused();
+});
+
+test('SPA: focus on "Stop trying" moves to Try again when the wait gives up', async ({ page }) => {
+  await openWaiting(page, HOSTS[0], PAGES_UNDER_TEST[0], () => ({ ...FULL, retryAfter: 1 }), { budgetMs: 2500 });
+  await page.locator('[data-adm-stop]').focus();
+  await advance(page, 1000);
+  await advance(page, 1000);
+  await expect(card(page)).toContainText('No seat freed up');
+  await expect(page.locator('[data-adm-retry]')).toBeFocused();
+});
+
+test('SPA: focus on "Stop trying" stays on it when Full turns into Rate limited', async ({ page }) => {
+  await openWaiting(page, HOSTS[0], PAGES_UNDER_TEST[0], (n) => (n === 1 ? { ...FULL, retryAfter: 1 } : { ...RATE, retryAfter: 1 }));
+  await page.locator('[data-adm-stop]').focus();
+  await advance(page, 1000);
+  await expect(card(page)).toContainText('Too many requests');
+  await expect(page.locator('[data-adm-stop]')).toBeFocused();
+});
+
+// B3: a give-up reached with focus on Cancel leaves it on Try again, the embed too.
+for (const target of PAGES_UNDER_TEST) {
+  const host = HOSTS[0];
+
+  test(`${target.name}: give-up with focus on Cancel moves focus to Try again, and it stays there`, async ({ page }) => {
+    await openWaiting(page, host, target, () => ({ ...FULL, retryAfter: 1 }), { budgetMs: 2500 });
+    // From the keyboard: a mouse click does not focus a button in WebKit.
+    await page.locator('#run-query-btn').focus();
+    await page.keyboard.press('Enter');
+    await answered(page);
+    await expect(runLabel(page)).toHaveText('Cancel');
+    await expect(page.locator('#run-query-btn')).toBeFocused();
+    await advance(page, 1000);
+    await advance(page, 1000);
+    await expect(card(page)).toContainText('No seat freed up');
+    await expect(page.locator('[data-adm-retry]')).toBeFocused();
+    await page.clock.runFor(2000);
+    expect(await focusedName(page)).toBe('Try again');
+  });
+}

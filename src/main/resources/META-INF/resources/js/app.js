@@ -1251,7 +1251,22 @@ function fmtVal(v) {
 
 const OP_META = { '+I': { cls: 'op-i', label: 'INSERT' }, '+U': { cls: 'op-uu', label: 'UPDATE' }, '-U': { cls: 'op-du', label: 'RETRACT' }, '-D': { cls: 'op-d', label: 'DELETE' } };
 
+// A redraw replaces the waiting card and its buttons. Focus that was in the card goes to the same
+// button in the new card, else to Try again once the wait gave up, else to Run: never to the page
+// (docs/design/admission-ux.md section 4). Focus anywhere else is left alone.
 function renderActiveView() {
+  const active = document.activeElement;
+  const inCard = active instanceof Element && !!active.closest('#results-container .adm');
+  const same = inCard && ['[data-adm-stop]', '[data-adm-retry]'].find((sel) => active.matches(sel));
+  drawActiveView();
+  if (!inCard || document.activeElement === active) return;
+  const body = document.getElementById('results-container');
+  const target = (same && body.querySelector(`.adm ${same}`))
+    || (ADM.gaveUp && !ADM.wait && body.querySelector('.adm [data-adm-retry]')) || runButton();
+  if (target) target.focus();
+}
+
+function drawActiveView() {
   updatePhoneResultCount();
   const body = document.getElementById('results-container');
   if (!body) return;
