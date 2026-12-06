@@ -26,19 +26,26 @@ balances replicas randomly, without sticky sessions or horizontal autoscaling.
 - Phase 0: fix bean `483m`, gate the load test, measure, then scale the one service up (8 vCPU / 8 GB).
 - Phase 1: the client journals its DDL and replays it into a new session on `SESSION_NOT_FOUND`.
 - Phase 2: the session cap becomes atomic. "Full" stays `429 SESSION_LIMIT_EXCEEDED` and gains an
-  exposed `Retry-After`. The SPA and the embed wait and retry.
+  exposed `Retry-After`. The SPA and the embed wait and retry. The client side of remote placement ships
+  here, inert: `apiBase || controlApiBase`, the worker allowlist and CSP, and `placement=remote` on
+  create.
 - Phase 3 (planned): single-replica worker services `w1…wN`, each with its own domain and app sleep.
   `w1` is the only public create path and places sessions; workers create only on an authenticated
-  internal call and have no database. The client calls `apiBase || controlApiBase`.
+  internal call and have no database. `w1` places a session remotely only for a create that carries
+  `placement=remote`.
 
 ## Consequences
 
 - Capacity grows by adding a worker service, at no cost while it sleeps. Replay ends the lost-tables
   problem on deploys, sleep and idle expiry.
-- The "full" error keeps its status and code, so old clients behave as today.
-- With phase 3, every worker restarts on merge. Its CSP and CORS must allow and expose for the worker
-  origins.
-- Later work must honour: a worker serves only its own sessions and never creates on a public call.
+- The "full" error keeps its status and code, and pages loaded before phase 2 are never placed on
+  another worker, so they get no new status or body. Their one cost: in phase 3 they use only `w1`'s
+  seats until reloaded.
+- Phase 2 widens `connect-src` to `https://*.sql.selectstar.stream` (our own subdomains) before any
+  worker exists, since a loaded page cannot change its CSP. With phase 3, every worker restarts on
+  merge.
+- Later work must honour: a worker serves only its own sessions and never creates on a public call; no
+  session is placed remotely for a create without `placement=remote`.
   Framing stays limited to `/embed.html`, and the embed opens no session before Run. The idle timeout
   stays below Railway's ~5 min sleep threshold. Nothing keeps an idle worker awake.
 - Memory budgets count Flink managed memory (MiB per slot, outside the heap). Capacity figures stay

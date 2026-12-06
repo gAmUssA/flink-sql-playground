@@ -153,10 +153,12 @@ sequenceDiagram
   participant B as Browser (SPA or embed, served by w1 or Pages)
   participant W1 as w1, the control API (window.API_BASE, or same origin)
   participant W2 as w2 (w2.sql.selectstar.stream)
-  B->>W1: POST controlApiBase/api/sessions
+  B->>W1: POST controlApiBase/api/sessions?placement=remote (phase 2+ client)
   alt w1 has a free seat
     W1-->>B: 201 sessionId w1.uuid, no apiBase (client uses controlApiBase)
-  else w1 full
+  else w1 full and the create lacks placement=remote (pre-phase-2 page)
+    W1-->>B: 429 SESSION_LIMIT_EXCEEDED, Retry-After 15 (never placed remotely)
+  else w1 full, placement=remote
     W1->>W2: POST /internal/sessions over the private network (wakes w2)
     W2-->>W1: 201 sessionId w2.uuid
     W1-->>B: 201 sessionId w2.uuid, apiBase https://w2.sql.selectstar.stream
@@ -169,6 +171,24 @@ sequenceDiagram
   W2-->>B: NDJSON rows
 ```
 
+- **Remote placement only for clients that can use it.** A page loaded before phase 2 reads only
+  `sessionId` from the create answer and sends every session call to `controlApiBase`. Given a session
+  on `w2`, it would call `w1` with `w2`'s id and get `SESSION_NOT_FOUND`, though the create succeeded.
+  Its loaded JavaScript and CSP cannot change until a reload. So remote placement is opt-in per request:
+  - A client that can use a remote session says so on create with the query parameter
+    `placement=remote` (`POST /api/sessions?placement=remote`). A query parameter, not a header, keeps
+    the create a CORS simple request (no preflight to a possibly sleeping `w1`).
+  - `w1` places a create on another worker only when it carries `placement=remote`. Without it, `w1`
+    creates locally if it has a seat, or answers `429 SESSION_LIMIT_EXCEEDED` with `Retry-After`, even
+    when other workers have seats. An old page is never given an `apiBase`, never forwarded, and so
+    never sees `503 CAPACITY_WAKING`.
+  - Phase 2 ships the whole client side, inert until phase 3: `sessionApiBase = apiBase ||
+    controlApiBase` for every session call, the worker origin allowlist, the CSP `connect-src` for
+    `https://*.sql.selectstar.stream` (backend and Pages build, both pages), and `placement=remote` on
+    every create. A phase 2 server ignores the parameter and never sends `apiBase`. Workers therefore use
+    the fixed domains `wN.sql.selectstar.stream`, which the phase 2 CSP and allowlist already name.
+  - The signal is per request, so phase 3 needs no waiting period: pages loaded before phase 2 simply
+    stay on `w1`'s seats until reloaded.
 - **Placement.** `w1` fills itself first, then tries the next worker in a configured list (`w2`, `w3`,
   …). Filling in order keeps the high-numbered workers asleep. Each worker only knows its own load, so
   no registry, heartbeat or shared store is needed, and heartbeats would keep workers awake anyway.
@@ -196,7 +216,9 @@ sequenceDiagram
   serves the page; the Pages build sets it to `w1`'s origin). Each session gets
   `sessionApiBase = response.apiBase || controlApiBase`. A missing `apiBase` never means
   `location.origin`: on Pages that origin is a static host. Fiddles and build info stay on
-  `controlApiBase`. The client accepts `apiBase` only if it matches a configured worker origin pattern.
+  `controlApiBase`. The client accepts `apiBase` only if it matches the worker origin allowlist
+  (`^https://w[0-9]+\.sql\.selectstar\.stream$`); any other value fails the create. Shipped in phase 2,
+  inert until phase 3 (previous bullet).
 - **CORS.** Cross-origin calls already work: `quarkus.http.cors.origins` defaults to any origin. But
   `Retry-After` is not a CORS-safelisted response header, so a Pages page (calling `w1`) or any page
   calling `w2` cannot read it. Every worker sets `quarkus.http.cors.exposed-headers=Retry-After`
@@ -206,10 +228,10 @@ sequenceDiagram
   origin and `sql.selectstar.stream`. The embed's iframe document makes the calls, so the framing
   blog's origin is not needed.
 - **CSP.** The backend's `connect-src 'self'` and the Pages build's `connect-src 'self' <api origin>`
-  must allow the worker origins, for `index.html` and `embed.html`: `https://*.sql.selectstar.stream`,
-  or a list. `frame-ancestors` is unchanged, and framing stays limited to `/embed.html` (ADR 0008).
-- **Embed (#98).** No session before Run is unchanged. The first Run calls `POST /api/sessions` on
-  `controlApiBase` (`w1`; on Pages, the configured `API_BASE`), takes `apiBase || controlApiBase` and
+  must allow the worker origins, for `index.html` and `embed.html`: `https://*.sql.selectstar.stream`.
+  This ships in phase 2, because CSP is fixed when a page loads. `frame-ancestors` is unchanged, and framing stays limited to `/embed.html` (ADR 0008).
+- **Embed (#98).** No session before Run is unchanged. The first Run calls
+  `POST /api/sessions?placement=remote` on `controlApiBase` (`w1`; on Pages, the configured `API_BASE`), takes `apiBase || controlApiBase` and
   reuses the session for later Runs.
 - **Database: workers have none.** The image is built with the `supabase` profile (it fixes the JDBC
   driver at build time), and that profile, `application.properties` and the code would touch the
@@ -287,28 +309,38 @@ case, and spill-over placement depends on "full" being exact. Phase 2 therefore:
 
 ### Error contract: compatible, no new status for "full"
 
-Old and new clients cannot be told apart (no version signal), so "full" keeps today's status and code
-and only gains information. The rejected alternative, switching "full" to `503 CAPACITY_FULL`, would make
-an old full SPA show "Failed to create session" and an old embed retry blindly for up to 115 s, with no
-way to tell which callers are old.
+The server cannot tell an old page from a new one by status handling, so "full" keeps today's status
+and code and only gains information. The one signal it does get is `placement=remote` on create
+(section 2), and it uses that only to decide whether remote placement is allowed. The rejected
+alternative, switching "full" to `503 CAPACITY_FULL`, would make an old full SPA show "Failed to create
+session" and an old embed retry blindly for up to 115 s, for no gain.
 
-| Situation | Status | `code` | `Retry-After` | Old SPA (today's `app.js`) | Old embed | New SPA and embed (phase 2) |
+"Old" means a page loaded before phase 2 (today's `app.js`); it never sends `placement=remote`. "New"
+means a phase 2 or later page; it always does.
+
+| Situation | Status | `code` | `Retry-After` | Old SPA | Old embed | New SPA and embed |
 |---|---|---|---|---|---|---|
-| Seat free | 201 | — | — | works | works | works |
-| No free seat (any phase) | **429** | `SESSION_LIMIT_EXCEEDED` (unchanged) | **new**: 5 to 30 s with jitter, at least 1 | unchanged: "Session limit reached — try later" | unchanged: stops | waiting room, retries after `Retry-After` |
+| Seat free on `w1` | 201, no `apiBase` | — | — | works | works | works |
+| Phase 3: `w1` full, another worker has a seat | new: 201 with `apiBase`; old: **429** | old: `SESSION_LIMIT_EXCEEDED` | old: yes | unchanged: "Session limit reached — try later" (never placed remotely) | unchanged: stops (never placed remotely) | works on the remote worker |
+| No free seat anywhere (any phase) | **429** | `SESSION_LIMIT_EXCEEDED` (unchanged) | **new**: 5 to 30 s with jitter, at least 1 | unchanged: "Session limit reached — try later" | unchanged: stops | waiting room, retries after `Retry-After` |
 | Client over its rate limit | 429 | `RATE_LIMITED` (ADR 0010) | yes | error | stops | "Slow down", retries after `Retry-After` |
-| Phase 3 only: next worker still waking past ~8 s | 503 | `CAPACITY_WAKING` | 3 | "Failed to create session" | retries (existing 503 loop) | waking state, retries |
+| Phase 3: next worker still waking past ~8 s | 503 (new clients only) | `CAPACITY_WAKING` | 3 | never sent: old pages are not forwarded | never sent | waking state, retries |
 
 - The body shape stays `{error, code}`. The client tells "full" from "slow down" by `code`, not by status.
 - `Retry-After` is readable cross-origin only with `quarkus.http.cors.exposed-headers=Retry-After`.
   Phase 2 needs it already, for the Pages SPA reading `w1`.
-- `503 CAPACITY_WAKING` appears only in phase 3, which ships after the phase 2 clients. An old full SPA
-  cached across that deploy sees one "Failed to create session" and recovers on reload. That is the one
-  accepted regression.
-- Tests: a JVM test asserts the full answer is still 429 / `SESSION_LIMIT_EXCEEDED` with the ADR 0010 body
-  plus a bounded `Retry-After`. That is the contract old clients rely on. Playwright, with a stubbed API
-  (both pages, both hosts): new clients wait and then succeed. The old-client behaviour is pinned by the
-  same stub serving today's 429 without `Retry-After`; the new client must fall back to a default delay.
+- **Old clients get no new status or body.** Their one cost: in phase 3 they use only `w1`'s seats, so
+  they can see today's "full" answer while other workers still have seats. A reload loads the new page.
+- Tests:
+  - Old client against a new server: a JVM contract test asserts that the full answer is still 429 /
+    `SESSION_LIMIT_EXCEEDED` with the ADR 0010 body plus a bounded `Retry-After`. In phase 3, the
+    old-client spill-over test (section 9) runs today's `app.js` through a create on a full `w1` with a
+    free `w2`.
+  - New client against an old server: a stub serving today's 429 without `Retry-After`; the new client
+    falls back to a default delay.
+  - New client against a new server: Playwright with a stubbed API, both pages, both hosts. The client
+    waits and then succeeds; every create carries `placement=remote`; a stubbed `apiBase` on the
+    allowlist routes later session calls there; one off the allowlist fails the create.
 
 ### Waiting room
 
@@ -344,7 +376,8 @@ way to tell which callers are old.
 
 The workspace is a "team" workspace (Railway MCP `list-workspaces`), which suggests Pro, but the plan
 was not confirmed. Option F needs at most 4 to 6 services with one replica each, which fits Hobby and
-Pro. Each worker uses its Railway domain or one custom domain.
+Pro. Each worker uses one custom domain, `wN.sql.selectstar.stream` (fixed in phase 2's CSP and
+allowlist; section 2).
 
 What option F gets from these pieces is effectively **autoscaling with scale-to-zero**: workers wake on
 the first private-network request from `w1`, and they sleep when quiet. The ceiling is the number of
@@ -537,11 +570,17 @@ option F. Fly.io stays the evaluated alternative. Each phase has its own bean un
 - The section 4 status/code matrix: "full" stays `429 SESSION_LIMIT_EXCEEDED` and gains `Retry-After`;
   `RATE_LIMITED` unchanged; `CAPACITY_WAKING` reserved for phase 3. Update ADR 0010's error contract note.
 - `quarkus.http.cors.exposed-headers=Retry-After`.
+- The inert client side of remote placement (section 2): `sessionApiBase = apiBase || controlApiBase`
+  for every session call, the worker origin allowlist, CSP `connect-src` for
+  `https://*.sql.selectstar.stream` (backend and Pages build, both pages), and `placement=remote` on
+  every create.
 - UX design step: a UI specialist designs the waiting state for the SPA and the embed (states, copy,
   motion, accessibility, contrast ≥ 4.5:1) before the frontend is built. Then the frontend.
 - Tests: the burst test; a JVM contract test of the 429 body and header; Playwright for both pages on
   both hosts (backend-served, and Pages with `API_BASE` cross-origin) reading `Retry-After`, waiting,
   then succeeding; a stub without `Retry-After` (today's server) falls back to a default delay;
+  every create carries `placement=remote`; a stubbed `apiBase` routes session calls there (allowlisted)
+  or fails the create (not allowlisted); no `apiBase` uses `controlApiBase` on both hosts;
   `contrast.js` for the new state.
 - Roll back: revert. Old clients see exactly today's 429 behaviour, plus an unused header.
 
@@ -551,19 +590,30 @@ option F. Fly.io stays the evaluated alternative. Each phase has its own bean un
   wake a sleeping `w2`, how long does the forward wait, and how does a CORS preflight fail against a
   waking worker (a 502 without CORS headers)?
 - IaC: services `w2` … `wN` plus one spare in `.railway/railway.ts` (same source, Dockerfile, health
-  check; one replica; app sleep on; no pre-deploy Flyway), domains `wN.sql.selectstar.stream` or Railway
-  domains. Variables per worker: role `worker`, index, internal token, and the no-database set (section
+  check; one replica; app sleep on; no pre-deploy Flyway), domains `wN.sql.selectstar.stream` (fixed:
+  the phase 2 CSP and allowlist name them). Variables per worker: role `worker`, index, internal token, and the no-database set (section
   2). On `w1`: role `front`, the worker list, the token.
-- App: session id prefix; `w1` spill and forward with a timeout; pre-wake at 75%; worker role (public
+- App: session id prefix; `w1` spill and forward with a timeout, **only for creates that carry
+  `placement=remote`** (others get a local seat or 429); pre-wake at 75%; worker role (public
   create refused on workers, `/api/fiddles` refused on workers); `/internal/sessions` guarded by token
-  and private host; forwarded client IP; `apiBase` in `SessionResponse`. Frontend:
-  `sessionApiBase = apiBase || controlApiBase` with an origin allowlist; CSP `connect-src` in
-  `application.properties` and `build-static-site.js`.
+  and private host; forwarded client IP; `apiBase` in `SessionResponse`. Frontend: nothing new; the
+  client side shipped in phase 2.
 - Tests:
   - Role boundary (section 2): public create on a worker gives 403; spoofed internal calls give 403; a
     spoofed client header on a public path is ignored.
   - No database on a worker (section 2): boot with the placeholder URL, run presets, no connection
     attempts.
+  - Old client is never placed remotely. JVM level: on a full `w1` with a free `w2`, a create without
+    `placement=remote` gets 429 `SESSION_LIMIT_EXCEEDED` with `Retry-After`, `w1` never calls
+    `/internal/sessions`, and `w2`'s session count stays 0. The same create with `placement=remote` gets
+    201 with `apiBase`.
+  - **Old client through spill-over, in a browser.** The test writes today's `index.html`, `embed.html`
+    and `js/` from the last pre-phase-2 commit (`git show <sha>:<path>` at setup) and serves them.
+    Setup: 9090 `front` at `max-sessions=1` with its seat taken by a new client, and 9091 `worker` with a
+    free seat. The old SPA's create gets 429 and shows "Session limit reached — try later". The old
+    embed's Run shows its limit message. Neither page sends a request to `w2`'s origin or gets
+    `SESSION_NOT_FOUND` (Playwright network log), and `w2` holds no session. After the test frees
+    `w1`'s seat, the old page's next create gets a local 201 and its query returns rows.
   - **Two-worker end to end (yz6o acceptance).** Locally: two app processes (9090 `front`, 9091
     `worker`), each at `max-sessions=1`, `w1` spilling to `w2`. Create two sessions. The second carries
     `apiBase` for `w2`. Run a batch and a streaming preset on each, then kill `w2`. The client's rebuild
@@ -576,7 +626,7 @@ option F. Fly.io stays the evaluated alternative. Each phase has its own bean un
     build: preflight to `w2`, JSON execute, incremental NDJSON rows from `w2`, a readable `Retry-After`
     from `w1` and `w2`, and a bounded retry after a CORS-less 502 from a waking worker.
   - On Railway: the staging environment from the spike, running the same script via `load-test.mjs`
-    with `apiBase` support.
+    with `apiBase` and `placement=remote` support.
 - Roll back: remove `w2…wN` from the worker list variable (instant; no new sessions are placed there),
   then remove the services from IaC.
 
