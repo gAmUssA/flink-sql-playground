@@ -226,15 +226,35 @@ const STATES = [
     label: 'Every seat is taken',
     hint: { spa: 'We keep trying. Write your SQL meanwhile: press Run and it starts as soon as a seat frees up.' },
     next: true, meta: true, action: 'stop' },
+  { id: 'full-build', name: '2c Full, Build Schema pending (SPA only)', spaOnly: true, kind: 'wait', ic: 'hourglass', run: 'cancel', st: 'waiting', sb: 'waiting',
+    status: 'Every seat is taken. Waiting for one…',
+    label: 'Every seat is taken',
+    hint: { spa: 'Your schema builds by itself as soon as a seat frees up.' },
+    next: true, meta: true },
   { id: 'rate', name: '4 Rate limited, Run pressed', kind: 'wait', ic: 'hourglass', run: 'cancel', st: 'waiting', sb: 'waiting',
     status: 'Too many requests. Retrying by itself…',
     label: 'Too many requests',
     hint: { spa: 'Many requests came from your network at once (a shared Wi-Fi does that). Your query runs by itself in a moment.', embed: 'Your network sent many requests at once. Your query runs by itself in a moment.' },
     next: true, meta: true },
+  { id: 'rate-load', name: '4b Rate limited, no Run yet (SPA only)', spaOnly: true, kind: 'wait', ic: 'hourglass', run: 'run', st: 'waiting', sb: 'waiting',
+    status: 'Too many requests. Retrying by itself…',
+    label: 'Too many requests',
+    hint: { spa: 'Many requests came from your network at once (a shared Wi-Fi does that). We keep trying; press Run and it starts as soon as we get in.' },
+    next: true, meta: true, action: 'stop' },
+  { id: 'rate-build', name: '4c Rate limited, Build Schema pending (SPA only)', spaOnly: true, kind: 'wait', ic: 'hourglass', run: 'cancel', st: 'waiting', sb: 'waiting',
+    status: 'Too many requests. Retrying by itself…',
+    label: 'Too many requests',
+    hint: { spa: 'Many requests came from your network at once (a shared Wi-Fi does that). Your schema builds by itself in a moment.' },
+    next: true, meta: true },
   { id: 'gaveup', name: '3 Gave up (was full)', kind: 'stop', ic: 'info', run: 'run', st: 'stopped', sb: 'no seat',
     status: 'No seat freed up. Press Run to try again.',
     label: 'No seat freed up',
     hint: { spa: 'We tried for 3 minutes. Your SQL is still here. Try again now, or in a few minutes.', embed: 'We tried for 3 minutes. Your SQL is still here.' },
+    action: 'retry' },
+  { id: 'gaveup-rate', name: '3c Gave up (Retry-After past the budget)', kind: 'stop', ic: 'info', run: 'run', st: 'stopped', sb: 'rate limited',
+    status: 'Too many requests. Try again in 25 min.',
+    label: 'Too many requests',
+    hint: { spa: 'Too many requests came from your network. Try again in 25 min; your SQL stays here.', embed: 'Too many requests came from your network. Try again in 25 min; your SQL stays here.' },
     action: 'retry' },
   { id: 'gaveup-wake', name: '3b Gave up (never woke)', kind: 'stop', ic: 'info', run: 'run', st: 'error', sb: 'error',
     status: 'The Flink cluster did not wake up. Press Run to try again.',
@@ -260,7 +280,7 @@ function card(s, surface, frozen) {
   const cls = { wake: 'is-wake', wait: 'is-wait', stop: 'is-stop', done: 'is-done' }[s.kind];
   const secs = frozen ? 12 : '<span data-tick>12</span>';
   const next = s.next ? `<div class="adm-next" aria-hidden="true"><span class="adm-next-txt" data-measure="countdown">Next try in <b data-measure="countdown number">${secs} s</b></span><span class="adm-bar"><i style="--adm-dur:12s"></i></span></div>` : '';
-  const meta = s.meta ? `<span class="adm-meta" aria-hidden="true" data-measure="meta line">Waiting ${s.id === 'waking-long' ? '0:16' : '0:48'} · stops after 3:00</span>` : '';
+  const meta = s.meta ? `<span class="adm-meta" aria-hidden="true" data-measure="meta line">Waiting ${s.id === 'waking-long' ? '0:16 · stops after 1:30' : '0:48 · stops after 3:00'}</span>` : '';
   let action = '';
   if (s.action === 'stop') action = `<div class="wt-actions"><button type="button" class="btn ghost" data-measure="Stop trying button">${icon('x', 14)} Stop trying</button></div>`;
   if (s.action === 'retry') action = `<div class="wt-actions"><button type="button" class="btn outline" data-measure="Try again button">${icon('refresh', 14)} Try again</button></div>`;

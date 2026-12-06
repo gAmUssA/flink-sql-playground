@@ -5,7 +5,7 @@ status: completed
 type: task
 priority: normal
 created_at: 2026-12-06T06:42:19Z
-updated_at: 2026-12-06T09:53:43Z
+updated_at: 2026-12-06T10:09:09Z
 parent: flink-sql-playground-yz6o
 ---
 
@@ -67,3 +67,7 @@ Old = a page loaded before phase 2 (never sends placement=remote); new = phase 2
 - Run Query carries `aria-disabled` while it ignores a press.
 - Advisories: card copy for a pending Build Schema and an idle rate limit, `title` on `#tb-status`, "rate limited" badge, hint hidden under 120 px.
 - docs/design/admission-ux.md: waking-only budget 1:30, DOM focus order, new copy rows, badge, reduced-motion note, answers to its open questions.
+
+- Prototype (docs/design/admission-ux/prototype.html): waking-only meta "stops after 1:30", and states for a pending Build Schema, an idle rate limit and the rate-limit give-up ("rate limited" badge).
+- `SessionAdmissionSmokeTest` waits for its SELECT 1 runs on its own pool, not the common ForkJoinPool: PR #100 sets the smoke JVM's common-pool parallelism to 2, and the waits starved the MiniCluster's start (bean 483m).
+- embed.spec.js: the two tests that read the Waking card hold the create that ends the wait on a promise.
