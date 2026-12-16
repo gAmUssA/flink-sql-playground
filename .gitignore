@@ -29,7 +29,6 @@ Thumbs.db
 !.claude/
 .claude/*
 !.claude/skills/
-.agents
 /.env
 
 # AI agent session/local files — may contain tokens and secrets
@@ -50,3 +49,9 @@ node_modules/
 src/main/resources/META-INF/resources/js/editor.bundle.js
 test-results/
 playwright-report/
+
+# ACR keeps the dependency lock in Git and regenerates local skills.
+!/.agents/
+.agents/*
+!.agents/.gitignore
+!.agents/registry.lock
